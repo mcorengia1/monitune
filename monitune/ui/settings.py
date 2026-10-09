@@ -88,6 +88,9 @@ class SettingsWindow(Gtk.Window):
         # across rebuilds so editing a point does not collapse the editor.
         self._expanded: set[str] = set()
         self._refresh_pending = False
+        # Guards the point-time handler against being re-entered by the
+        # focus-out that a modal warning triggers.
+        self._editing_point = False
         self._curves: dict[str, CurveView] = {}
 
         self._notebook = Gtk.Notebook()
@@ -407,28 +410,62 @@ class SettingsWindow(Gtk.Window):
             self._refresh_soon()
             self.controller.refresh_ui()
 
+    def _reject_time(self, entry, minute: int, message: str) -> None:
+        """Explains why a time was not accepted and puts the old one back.
+
+        The dialog is modal, so GTK delivers the entry's pending focus-out
+        while it is up, which calls the handler again. Without the flag that
+        second pass raises another dialog, and so on.
+        """
+        self._editing_point = True
+        try:
+            self._warn(message)
+            entry.set_text(format_time(minute))
+        finally:
+            self._editing_point = False
+
     def _on_point_time(self, entry, name: str, minute: int) -> None:
-        config = self.controller.config
-        points = dict(config.profile_points(name))
+        """Moves a point to another time of day.
+
+        Connected to both "activate" and "focus-out-event", so one edit runs it
+        twice: Enter, then the focus leaving. `minute` is the time this row was
+        built with, and after a successful move no point sits there any more —
+        which is how the second pass knows it has nothing left to do. Without
+        that check it re-read the new time, found it in the schedule (it had
+        just written it) and reported a collision with itself.
+        """
+        if self._editing_point:
+            return
+
+        points = dict(self.controller.config.profile_points(name))
+        if minute not in points:
+            return  # this row was already moved or removed
+
         try:
             wanted = parse_time(entry.get_text())
         except ValueError:
-            self._warn(f"\"{entry.get_text()}\" is not a time of day (use HH:MM).")
-            entry.set_text(format_time(minute))
+            self._reject_time(
+                entry, minute,
+                f"\"{entry.get_text()}\" is not a time of day (use HH:MM).",
+            )
             return
 
         if wanted == minute:
             return
         if wanted in points:
-            self._warn(f"There is already a point at {format_time(wanted)}.")
-            entry.set_text(format_time(minute))
+            self._reject_time(
+                entry, minute,
+                f"There is already a point at {format_time(wanted)}.",
+            )
             return
 
-        points[wanted] = points.pop(minute, 50)
+        points[wanted] = points.pop(minute)
         self._store_points(name, sorted(points.items()))
 
     def _on_point_value(self, spin, name: str, minute: int) -> None:
         points = dict(self.controller.config.profile_points(name))
+        if minute not in points:
+            return  # a stale row, from before the schedule was rebuilt
         points[minute] = int(spin.get_value())
         # No rebuild: that would pull focus out of the control being dragged.
         self._store_points(name, sorted(points.items()), rebuild=False)

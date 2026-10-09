@@ -603,6 +603,97 @@ def test_panel_focus_guard() -> None:
     panel.destroy()
 
 
+def test_schedule_editor() -> None:
+    """Editing a schedule point, which fires its handler more than once.
+
+    The time entry is connected to both "activate" and "focus-out-event", so
+    one edit runs the handler twice, and a modal warning delivers a further
+    focus-out while it is up. Both used to misfire: the second pass found the
+    time it had just written and reported a collision with itself, and a real
+    collision stacked dialogs without end.
+    """
+    if not os.environ.get("DISPLAY"):
+        return
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    from .ui.settings import SettingsWindow
+
+    config = Config.load(Path(tempfile.mkdtemp()) / "c.json")
+    config.set_profile_points("Desk", [(0, 50), (12 * 60, 50)])
+
+    class _Engine:
+        def now(self): return datetime(2026, 10, 9, 15, 30)
+
+    class _Controller:
+        def __init__(self):
+            self.config, self.engine = config, _Engine()
+        def status_snapshot(self):
+            return {"monitors": [], "profiles": {}, "next_event": None}
+        def save_config(self): pass
+        def reapply(self): pass
+        def refresh_ui(self): pass
+        def profile_value(self, name): return 50
+
+    window = SettingsWindow(_Controller())
+    warnings: list[str] = []
+    # A real dialog would block; what matters is how often it is raised, and
+    # that the focus-out it causes does not raise another.
+    window._warn = lambda message: (
+        warnings.append(message),
+        window._on_point_time(field, "Desk", 12 * 60),
+    ) and None
+
+    window._expanded.add("Desk")
+    window.refresh()
+
+    def find_entries(widget, found):
+        if isinstance(widget, Gtk.Entry):
+            found.append(widget)
+        elif isinstance(widget, Gtk.Container):
+            for child in widget.get_children():
+                find_entries(child, found)
+        return found
+
+    fields = [e for e in find_entries(window._profiles_page, []) if ":" in e.get_text()]
+    check(len(fields) == 2, f"the schedule editor shows one row per point ({len(fields)})")
+    field = fields[-1]  # the 12:00 row
+
+    # Moving a point: the handler runs twice for the one edit.
+    field.set_text("18:00")
+    window._on_point_time(field, "Desk", 12 * 60)  # activate
+    window._on_point_time(field, "Desk", 12 * 60)  # focus-out, same stale minute
+    check(config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
+          "a point moves to the time that was typed")
+    check(not warnings, f"moving a point warns about nothing ({warnings})")
+
+    # A genuine collision: one complaint, nothing changed, the old time back.
+    field.set_text("00:00")
+    window._on_point_time(field, "Desk", 18 * 60)
+    check(len(warnings) == 1, f"a real collision warns exactly once ({len(warnings)})")
+    check(config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
+          "a rejected time leaves the schedule alone")
+    check(field.get_text() == "18:00", "a rejected time is put back in the field")
+
+    # An unparseable time is refused the same way.
+    warnings.clear()
+    field.set_text("25:99")
+    window._on_point_time(field, "Desk", 18 * 60)
+    check(len(warnings) == 1, f"an invalid time warns exactly once ({len(warnings)})")
+    check(field.get_text() == "18:00", "an invalid time is put back too")
+
+    # A row left over from an earlier layout must not resurrect its point.
+    warnings.clear()
+    window._on_point_time(field, "Desk", 7 * 60)  # no point at 07:00 any more
+    check(not warnings and config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
+          "a stale row does nothing at all")
+
+    window.destroy()
+
+
 # --------------------------------------------------------------------- main
 
 
@@ -620,6 +711,7 @@ def main() -> int:
         ("engine", test_engine),
         ("ipc", test_ipc_framing),
         ("ui", test_panel_focus_guard),
+        ("editor", test_schedule_editor),
     ]:
         before = len(_failures)
         test()
