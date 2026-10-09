@@ -37,6 +37,10 @@ class Engine:
         self._monitors: list[ddc.Monitor] = []
         self._by_key: dict[str, ddc.Monitor] = {}
         self.last_error: str | None = None
+        # Set when a decision changed the stored state on its own (not because
+        # the user asked). Whoever finishes the operation persists it.
+        self._dirty = False
+        self._last_verify = 0.0
 
     # ------------------------------------------------------------- location
 
@@ -65,21 +69,26 @@ class Engine:
         This is the panel's "sync" action, and also the recovery plan when a
         write fails.
         """
-        self._monitors = ddc.detect()
-        self._by_key = {m.key: m for m in self._monitors}
+        detected = ddc.detect()
+        with self.config.lock:
+            # Assigned as a whole so a reader on the other thread always sees a
+            # complete list, never one being filled in.
+            self._monitors = detected
+            self._by_key = {m.key: m for m in detected}
 
-        for monitor in self._monitors:
-            entry = self.config.monitor(monitor.key, monitor.label)
-            if entry.get("last_bus") != monitor.bus:
-                # The bus changed (cable, port, dock or reboot): the EDID
-                # identity is the same, so the stored state is kept.
-                log.info(
-                    "%s is now on bus %s (was %s)",
-                    monitor.key, monitor.bus, entry.get("last_bus"),
-                )
-                entry["last_bus"] = monitor.bus
-                entry["last_applied"] = None  # the real brightness is unknown
-        self.config.save()
+            for monitor in detected:
+                entry = self.config.monitor(monitor.key, monitor.label)
+                if entry.get("last_bus") != monitor.bus:
+                    # The bus changed (cable, port, dock or reboot): the EDID
+                    # identity is the same, so the stored state is kept.
+                    log.info(
+                        "%s is now on bus %s (was %s)",
+                        monitor.key, monitor.bus, entry.get("last_bus"),
+                    )
+                    entry["last_bus"] = monitor.bus
+                    entry["last_applied"] = None  # the real brightness is unknown
+            self._dirty = False
+            self.config.save()
         return self.monitors
 
     def ensure_detected(self) -> None:
@@ -107,9 +116,12 @@ class Engine:
             name = entry.get("profile")
             value = self.config.profiles.get(name)
             if value is None:
-                # The profile was deleted: fall back to automatic instead of failing.
+                # The profile was deleted: fall back to automatic instead of
+                # failing. The change has to be persisted, or the warning comes
+                # back on every tick.
                 log.warning("Profile %r no longer exists; %s returns to automatic", name, key)
                 entry["mode"] = MODE_AUTO
+                self._dirty = True
                 return self.target_for(key)
             return int(value)
 
@@ -174,7 +186,57 @@ class Engine:
     def apply_all(self, force: bool = False) -> dict[str, int | None]:
         """Applies the brightness to every known monitor."""
         self.ensure_detected()
-        return {m.key: self.apply(m.key, force) for m in self._monitors}
+        with self.config.lock:
+            result = {m.key: self.apply(m.key, force) for m in self.monitors}
+            self._save_if_dirty()
+        return result
+
+    def _save_if_dirty(self) -> None:
+        """Persists state the engine changed by itself, if there is any."""
+        if self._dirty:
+            self._dirty = False
+            self.config.save()
+
+    # --------------------------------------------------------- verification
+
+    def invalidate_applied(self) -> None:
+        """Forgets what we believe the monitors are showing.
+
+        Used when the brightness may have changed without us: after a resume,
+        or when a monitor came back from standby. The next apply then writes
+        unconditionally instead of short-circuiting on an equal target.
+        """
+        with self.config.lock:
+            for entry in self.config.monitors.values():
+                entry["last_applied"] = None
+
+    def verify(self) -> None:
+        """Reads the real brightness back and corrects our belief of it.
+
+        `apply` skips the write when the target equals `last_applied`, which is
+        what keeps the I2C bus quiet. The cost is that any change made behind
+        our back (the monitor's own buttons, another tool, a panel that reset
+        itself on power loss) would never be corrected, because the stored
+        value still looks right. This is the periodic reality check.
+        """
+        for monitor in self.monitors:
+            entry = self.config.monitor(monitor.key, monitor.label)
+            believed = entry.get("last_applied")
+            if believed is None:
+                continue  # nothing to contradict
+            try:
+                actual = ddc.get_brightness(monitor.bus)
+            except ddc.DDCError as exc:
+                log.debug("Could not read %s back: %s", monitor.key, exc)
+                continue
+            # ddcutil reports a raw value scaled to the monitor's own maximum,
+            # so a rounding difference of one is noise, not a real change.
+            if abs(actual - believed) > 1:
+                log.info(
+                    "%s is at %s%%, not the %s%% we set; correcting",
+                    monitor.key, actual, believed,
+                )
+                entry["last_applied"] = None
 
     # ------------------------------------------------------------ UI changes
 
@@ -203,34 +265,40 @@ class Engine:
     def set_manual(self, target: str, value: int, revert: str | None = None) -> None:
         """Pins a one-off manual brightness."""
         value = max(0, min(100, int(value)))
-        for key in self._resolve_keys(target):
-            entry = self.config.monitor(key)
-            entry["mode"] = MODE_MANUAL
-            entry["manual_value"] = value
-            self._schedule_revert(key, revert)
-            self.apply(key)
-        self.config.save()
+        with self.config.lock:
+            for key in self._resolve_keys(target):
+                entry = self.config.monitor(key)
+                entry["mode"] = MODE_MANUAL
+                entry["manual_value"] = value
+                self._schedule_revert(key, revert)
+                self.apply(key)
+            self._dirty = False
+            self.config.save()
 
     def set_profile(self, target: str, name: str, revert: str | None = None) -> None:
         """Applies a saved profile."""
         if name not in self.config.profiles:
             raise KeyError(f"Profile {name!r} does not exist")
-        for key in self._resolve_keys(target):
-            entry = self.config.monitor(key)
-            entry["mode"] = MODE_PROFILE
-            entry["profile"] = name
-            self._schedule_revert(key, revert)
-            self.apply(key)
-        self.config.save()
+        with self.config.lock:
+            for key in self._resolve_keys(target):
+                entry = self.config.monitor(key)
+                entry["mode"] = MODE_PROFILE
+                entry["profile"] = name
+                self._schedule_revert(key, revert)
+                self.apply(key)
+            self._dirty = False
+            self.config.save()
 
     def set_auto(self, target: str) -> None:
         """Returns the monitor to automatic mode."""
-        for key in self._resolve_keys(target):
-            entry = self.config.monitor(key)
-            entry["mode"] = MODE_AUTO
-            entry["revert_at"] = None
-            self.apply(key)
-        self.config.save()
+        with self.config.lock:
+            for key in self._resolve_keys(target):
+                entry = self.config.monitor(key)
+                entry["mode"] = MODE_AUTO
+                entry["revert_at"] = None
+                self.apply(key)
+            self._dirty = False
+            self.config.save()
 
     def adjust(self, target: str, delta: int, revert: str | None = None) -> int | None:
         """Raises or lowers the brightness relatively (scrolling over the icon).
@@ -260,20 +328,23 @@ class Engine:
         """Periodic step: processes pending reverts and refreshes automatic mode."""
         self.ensure_detected()
         now_ts = time.time()
-        reverted = False
 
-        for monitor in self._monitors:
-            entry = self.config.monitor(monitor.key, monitor.label)
-            revert_at = entry.get("revert_at")
-            if revert_at and now_ts >= revert_at:
-                log.info("%s returns to automatic (solar transition)", monitor.key)
-                entry["mode"] = MODE_AUTO
-                entry["revert_at"] = None
-                reverted = True
+        interval = int(self.config["verify_seconds"])
+        if interval > 0 and now_ts - self._last_verify >= interval:
+            self._last_verify = now_ts
+            self.verify()
 
-        self.apply_all()
-        if reverted:
-            self.config.save()
+        with self.config.lock:
+            for monitor in self.monitors:
+                entry = self.config.monitor(monitor.key, monitor.label)
+                revert_at = entry.get("revert_at")
+                if revert_at and now_ts >= revert_at:
+                    log.info("%s returns to automatic (solar transition)", monitor.key)
+                    entry["mode"] = MODE_AUTO
+                    entry["revert_at"] = None
+                    self._dirty = True
+
+        self.apply_all()  # persists anything the steps above changed
 
     # ----------------------------------------------------------------- state
 
@@ -290,9 +361,13 @@ class Engine:
         return f"Manual{suffix}"
 
     def status(self) -> dict:
-        """The full state, for the CLI and the interface."""
+        """The full state, for the CLI and the interface.
+
+        Called from the GTK thread while the worker may be replacing the monitor
+        list, so it iterates the copy the property hands out.
+        """
         monitors = []
-        for monitor in self._monitors:
+        for monitor in self.monitors:
             entry = self.config.monitor(monitor.key, monitor.label)
             revert_at = entry.get("revert_at")
             monitors.append(

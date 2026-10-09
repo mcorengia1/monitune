@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from . import __version__
 from .engine import ALL
 from .ipc import NotRunning, send
 
@@ -90,6 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="monitune",
         description="External monitor brightness control over DDC/CI.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"monitune {__version__}"
     )
     sub = parser.add_subparsers(dest="command")
 

@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ from .config import Config, _parse_iso6709, location_for_timezone
 from .curve import smoothstep, target_brightness
 from .ddc import parse_detect, parse_vcp, _clean_stderr
 from .engine import Engine
+from .ipc import take_request
 from .solar import events_around, next_event, solar_day
 
 BA = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -227,6 +229,21 @@ def test_config() -> None:
     check("DayLight" in partial.profiles, "missing keys take the default")
     check(partial["tray"]["scroll_step"] == 5, "new options take the default")
 
+    # A deleted profile must not come back: the defaults sit underneath the
+    # stored config, so merging them key by key used to resurrect it.
+    tmp.write_text(json.dumps({"profiles": {"DayLight": 85, "Night": 20}}))
+    pruned = Config.load(tmp)
+    check("Movie" not in pruned.profiles, "a deleted profile stays deleted")
+    check(sorted(pruned.profiles) == ["DayLight", "Night"],
+          "only the profiles the user kept survive")
+
+    # ...but a monitor stored before a field existed still gains it.
+    tmp.write_text(json.dumps({"monitors": {"A:B:C": {"mode": "manual", "manual_value": 42}}}))
+    old = Config.load(tmp).monitor("A:B:C")
+    check(old["manual_value"] == 42, "the stored monitor value is respected")
+    check("revert_at" in old and "last_bus" in old,
+          "an old monitor entry gains the new fields")
+
     # A corrupt config does not stop startup and is kept as .broken.
     tmp.write_text("{ this is not json")
     recovered = Config.load(tmp)
@@ -239,6 +256,33 @@ def test_config() -> None:
     check(config.revert_policy("X:Y:Z") == "next_transition", "the default policy is inherited")
     config.monitor("X:Y:Z")["revert"] = "never"
     check(config.revert_policy("X:Y:Z") == "never", "the monitor's own policy wins")
+
+    # Two threads saving at once: there are really two writers (the worker and
+    # the Preferences window), and a shared temporary file name used to let one
+    # overwrite the other's half-written file.
+    shared = Path(tempfile.mkdtemp()) / "config.json"
+    concurrent = Config.load(shared)
+    corrupt: list[str] = []
+
+    def hammer(value: int) -> None:
+        for index in range(25):
+            with concurrent.lock:
+                concurrent["transition_minutes"] = value + index
+            concurrent.save()
+            try:
+                json.loads(shared.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                corrupt.append(str(exc))
+
+    threads = [threading.Thread(target=hammer, args=(offset,)) for offset in (1, 100)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    check(not corrupt, f"concurrent saves never leave invalid JSON ({corrupt[:1]})")
+    leftovers = [p.name for p in shared.parent.iterdir() if p.name.endswith(".tmp")]
+    check(not leftovers, f"concurrent saves leave no temporary files ({leftovers})")
 
     # Location derived from tzdata.
     check(_parse_iso6709("-3436-05827") == (-34.6, -58.45), "ISO 6709 is parsed")
@@ -275,6 +319,14 @@ def test_engine() -> None:
     low, high = config.auto_range(key)
     check(low <= value <= high, "after the fallback the value is inside the automatic range")
 
+    # That fallback changes the stored state, so it has to reach disk; otherwise
+    # the warning repeats on every tick for the rest of the session.
+    check(engine._dirty, "the fallback marks the configuration as dirty")
+    engine._save_if_dirty()
+    check(not engine._dirty, "saving clears the dirty flag")
+    check(Config.load(config.path).monitor(key)["mode"] == "auto",
+          "the fallback to automatic is persisted")
+
     # The automatic range is honoured at any time of day.
     entry["mode"] = "auto"
     entry["auto"] = {"min": 30, "max": 60}
@@ -283,6 +335,46 @@ def test_engine() -> None:
 
     # 'all' expands to the detected monitors; with no detection, to none.
     check(engine._resolve_keys(key) == [key], "a specific target resolves to one monitor")
+
+
+# ----------------------------------------------------------------------- ipc
+
+
+def test_ipc_framing() -> None:
+    """Request framing, which the daemon used to get wrong.
+
+    It assumed a whole request always arrives in a single packet, and read it
+    with a blocking call on the GTK thread.
+    """
+    request, rest = take_request(b'{"cmd": "ping"}\n')
+    check(request == {"cmd": "ping"}, "a complete request is parsed")
+    check(rest == b"", "nothing is left over")
+
+    # Split mid-JSON, as a short write would deliver it.
+    first, second = b'{"cmd": "se', b't", "value": 40}\n'
+    request, buffer = take_request(first)
+    check(request is None, "a partial request yields nothing yet")
+    check(buffer == first, "the partial request is kept in the buffer")
+    request, rest = take_request(buffer + second)
+    check(request == {"cmd": "set", "value": 40}, "the reassembled request is parsed")
+
+    # A client that connects and says nothing must never block the caller.
+    check(take_request(b"") == (None, b""), "an empty buffer yields nothing")
+    check(take_request(b"garbage with no newline")[0] is None,
+          "an unterminated line yields nothing")
+
+    # Trailing bytes belong to whatever comes next, not to this request.
+    request, rest = take_request(b'{"cmd": "status"}\nextra')
+    check(request == {"cmd": "status"} and rest == b"extra",
+          "the remainder is handed back")
+
+    # Malformed JSON has to raise, so the daemon can answer with an error
+    # instead of treating it as an unfinished request.
+    try:
+        take_request(b"{not json}\n")
+        check(False, "malformed JSON raises")
+    except ValueError:
+        check(True, "malformed JSON raises")
 
 
 # ----------------------------------------------------------------------- ui
@@ -366,6 +458,7 @@ def main() -> int:
         ("ddcutil", test_ddc_parsing),
         ("config", test_config),
         ("engine", test_engine),
+        ("ipc", test_ipc_framing),
         ("ui", test_panel_focus_guard),
     ]:
         before = len(_failures)

@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,10 @@ DEFAULTS: dict[str, Any] = {
     "location": {"lat": -34.6037, "lon": -58.3816, "tz": "America/Argentina/Buenos_Aires"},
     "transition_minutes": 60,
     "poll_seconds": 300,
+    # How often the real brightness is read back from the monitor to catch
+    # changes made behind our back (physical buttons, another tool, a panel that
+    # reset itself). Reading costs a DDC round trip, so it is not done often.
+    "verify_seconds": 1800,
     "tray": {"enabled": True, "scroll_step": 5, "scroll_target": "all"},
     "profiles": {"DayLight": 85, "Night": 20, "Movie": 8, "Full": 100},
     "defaults": {
@@ -40,6 +46,12 @@ DEFAULTS: dict[str, Any] = {
     },
     "monitors": {},
 }
+
+# Collections that belong to the user, not to the defaults. They are taken
+# verbatim from the stored config instead of being merged key by key: otherwise
+# anything the user deleted (a profile, a monitor) would come back on the next
+# start, because the defaults sit underneath.
+USER_OWNED = ("profiles", "monitors")
 
 MONITOR_DEFAULTS: dict[str, Any] = {
     "label": "",
@@ -55,6 +67,24 @@ MONITOR_DEFAULTS: dict[str, Any] = {
 
 # ISO 6709 as it appears in zone.tab: +-DDMM+-DDDMM or +-DDMMSS+-DDDMMSS
 _RE_ISO6709 = re.compile(r"^([+-])(\d{2})(\d{2})(\d{2})?([+-])(\d{3})(\d{2})(\d{2})?$")
+
+
+def _read_umask() -> int:
+    """The process umask, read once at import.
+
+    Reading it means setting it, so this happens while the program is still
+    single-threaded rather than on every save.
+    """
+    current = os.umask(0o022)
+    os.umask(current)
+    return current
+
+
+_UMASK = _read_umask()
+
+
+def _umask() -> int:
+    return _UMASK
 
 
 def system_timezone() -> str:
@@ -123,15 +153,37 @@ def detected_location() -> dict[str, Any]:
 def _deep_merge(base: dict, override: dict) -> dict:
     """Merges `override` onto `base` without losing new keys from the defaults.
 
-    This keeps an older config valid as options get added.
+    This keeps an older config valid as options get added. The exception is
+    `USER_OWNED`: those collections are replaced whole, never merged, so a
+    deleted entry stays deleted. When the key is absent from `override`
+    altogether the defaults still seed it, which is what a brand new config
+    needs.
     """
     result = copy.deepcopy(base)
     for key, value in override.items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
+        if key in USER_OWNED and isinstance(value, dict):
+            result[key] = copy.deepcopy(value)
+        elif isinstance(value, dict) and isinstance(result.get(key), dict):
             result[key] = _deep_merge(result[key], value)
         else:
             result[key] = copy.deepcopy(value)
     return result
+
+
+def _complete_monitors(monitors: dict) -> dict:
+    """Fills every stored monitor with the keys it is missing.
+
+    `monitors` is taken verbatim by the merge, so this is what keeps an older
+    entry valid as fields get added to `MONITOR_DEFAULTS`.
+    """
+    for key, entry in monitors.items():
+        if not isinstance(entry, dict):
+            log.warning("Ignoring the malformed entry for monitor %r", key)
+            monitors[key] = copy.deepcopy(MONITOR_DEFAULTS)
+            continue
+        for field, default in MONITOR_DEFAULTS.items():
+            entry.setdefault(field, copy.deepcopy(default))
+    return monitors
 
 
 class Config:
@@ -140,6 +192,10 @@ class Config:
     def __init__(self, data: dict[str, Any], path: Path = CONFIG_PATH):
         self.data = data
         self.path = path
+        # The worker thread mutates this while the GTK thread reads it (to
+        # refresh the UI) and writes it (from Preferences). Every mutate-then-
+        # save sequence has to hold this lock to be atomic as a whole.
+        self.lock = threading.RLock()
 
     # ----------------------------------------------------------------- load
 
@@ -153,7 +209,9 @@ class Config:
             raw = json.loads(path.read_text())
             if not isinstance(raw, dict):
                 raise ValueError("the config is not a JSON object")
-            return cls(_deep_merge(defaults, raw), path)
+            data = _deep_merge(defaults, raw)
+            _complete_monitors(data["monitors"])
+            return cls(data, path)
         except FileNotFoundError:
             log.info("No previous config; creating a new one at %s", path)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -174,19 +232,36 @@ class Config:
     # ----------------------------------------------------------------- save
 
     def save(self) -> None:
-        """Atomic write: written aside, then swapped in one step."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        try:
-            with open(tmp, "w") as handle:
-                json.dump(self.data, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, self.path)
-        except OSError as exc:
-            log.error("Could not save the configuration: %s", exc)
-            tmp.unlink(missing_ok=True)
+        """Atomic write: written aside, then swapped in one step.
+
+        The temporary file gets a unique name because there are two writers (the
+        worker thread and the Preferences window): a fixed name would have them
+        writing over each other's half-finished file.
+        """
+        with self.lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=self.path.parent, prefix=".config-", suffix=".tmp"
+                )
+            except OSError as exc:
+                log.error("Could not save the configuration: %s", exc)
+                return
+
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w") as handle:
+                    json.dump(self.data, handle, indent=2, ensure_ascii=False)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # mkstemp creates the file 0600; the config is not a secret and
+                # should follow the user's umask like the rest of their dotfiles.
+                os.chmod(tmp, 0o644 & ~_umask())
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                log.error("Could not save the configuration: %s", exc)
+                tmp.unlink(missing_ok=True)
 
     # -------------------------------------------------------------- accessors
 
