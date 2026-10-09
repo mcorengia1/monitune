@@ -8,9 +8,26 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
-from ..config import MODE_AUTO, MODE_MANUAL, MODE_PROFILE  # noqa: E402
+from ..config import (  # noqa: E402
+    MODE_AUTO,
+    MODE_MANUAL,
+    MODE_PROFILE,
+    PROFILE_DYNAMIC,
+)
 from ..engine import ALL  # noqa: E402
 from .style import install_css  # noqa: E402
+
+
+def _profile_signature(profiles: dict[str, dict]) -> tuple:
+    """What the profile buttons actually show, for spotting a real change.
+
+    Rebuilding on the set of names alone would freeze a scheduled profile's
+    number at whatever it was when the panel was built.
+    """
+    return tuple(
+        (name, info.get("kind"), info.get("value"))
+        for name, info in profiles.items()
+    )
 
 # How long a manual or profile change lasts before automatic mode resumes.
 # The wording answers the question "until when?" so it makes sense without
@@ -52,6 +69,7 @@ class MonitorTab(Gtk.Box):
         self._applied_value: int | None = None
         self._updating = False
         self._profile_buttons: dict[str, Gtk.Button] = {}
+        self._rendered_profiles: tuple = ()
 
         if subtitle:
             label = Gtk.Label(label=subtitle, xalign=0)
@@ -122,32 +140,44 @@ class MonitorTab(Gtk.Box):
 
     # ------------------------------------------------------------- profiles
 
-    def rebuild_profiles(self, profiles: dict[str, int]) -> None:
+    def rebuild_profiles(self, profiles: dict[str, dict]) -> None:
         """Rebuilds the profile buttons (they change from Preferences)."""
         for child in self._profile_box.get_children():
             self._profile_box.remove(child)
         self._profile_buttons.clear()
 
-        for name, value in profiles.items():
+        for name, info in profiles.items():
             button = Gtk.Button()
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             title = Gtk.Label(label=name)
-            percent = Gtk.Label(label=f"{value}%")
+            # A scheduled profile shows what it means right now, flagged so the
+            # number does not read as something fixed.
+            scheduled = info.get("kind") == PROFILE_DYNAMIC
+            caption = f"{info.get('value')}%" + (" · sched." if scheduled else "")
+            percent = Gtk.Label(label=caption)
             percent.get_style_context().add_class("monitune-status")
             box.pack_start(title, False, False, 0)
             box.pack_start(percent, False, False, 0)
             button.add(box)
             button.get_style_context().add_class("monitune-profile")
+            if scheduled:
+                button.set_tooltip_text(
+                    f"{name} follows a schedule; it is at {info.get('value')}% "
+                    "right now and keeps moving through the day."
+                )
             button.connect("clicked", self._on_profile_clicked, name)
             self._profile_buttons[name] = button
             self._profile_box.add(button)
         self._profile_box.show_all()
+        self._rendered_profiles = _profile_signature(profiles)
 
     # ----------------------------------------------------------- real state
 
-    def refresh(self, info: dict, profiles: dict[str, int]) -> None:
+    def refresh(self, info: dict, profiles: dict[str, dict]) -> None:
         """Syncs the widgets with the real state and drops anything pending."""
-        if set(profiles) != set(self._profile_buttons):
+        # Compared on the values too, not just the names: a scheduled profile's
+        # number drifts through the day and the button has to keep up.
+        if _profile_signature(profiles) != self._rendered_profiles:
             self.rebuild_profiles(profiles)
 
         self._updating = True

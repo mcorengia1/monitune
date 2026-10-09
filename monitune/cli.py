@@ -82,9 +82,38 @@ def _print_status(status: dict) -> None:
         print(f"  Next solar transition: {status['next_event']}")
     profiles = status.get("profiles", {})
     if profiles:
-        print("  Profiles: " + ", ".join(f"{k} {v}%" for k, v in profiles.items()))
+        print("  Profiles: " + ", ".join(
+            _profile_summary(name, info) for name, info in profiles.items()
+        ))
     if status.get("error"):
         print(f"\n  Last error: {status['error']}", file=sys.stderr)
+
+
+def _profile_summary(name: str, info: dict) -> str:
+    """One profile on a single line. A schedule shows what it means now."""
+    value = info.get("value")
+    if info.get("kind") == "dynamic":
+        return f"{name} {value}% (scheduled)"
+    return f"{name} {value}%"
+
+
+def _print_profiles(status: dict) -> None:
+    """Every profile, with the whole curve for the scheduled ones."""
+    profiles = status.get("profiles", {})
+    if not profiles:
+        print("No profiles.")
+        return
+
+    width = max(len(name) for name in profiles)
+    for name, info in profiles.items():
+        value = info.get("value")
+        if info.get("kind") == "dynamic":
+            print(f"  {name:<{width}}  {value:>3}%  scheduled, right now")
+            for point in info.get("points", []):
+                minute, point_value = point
+                print(f"      {minute // 60:02d}:{minute % 60:02d}  {point_value:>3}%")
+        else:
+            print(f"  {name:<{width}}  {value:>3}%  fixed")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("settings", help="open the preferences")
     sub.add_parser("sync", help="detect the monitors again")
     sub.add_parser("status", help="show the current state")
+    sub.add_parser("profiles", help="list the profiles and their schedules")
     sub.add_parser("daemon", help="run the daemon in the foreground")
     sub.add_parser("quit", help="shut Monitune down")
 
@@ -142,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
         response = _send({"cmd": "status"})
         if response.get("ok"):
             _print_status(response.get("status", {}))
+    elif command == "profiles":
+        response = _send({"cmd": "status"})
+        if response.get("ok"):
+            _print_profiles(response.get("status", {}))
     elif command == "auto":
         response = _send({"cmd": "set", "target": args.target, "mode": "auto"})
     elif command == "profile":

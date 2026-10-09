@@ -66,7 +66,7 @@ class Daemon:
         self.config = Config.load()
         self.engine = Engine(self.config)
         self.worker = Worker()
-        self._status: dict = {"monitors": [], "profiles": dict(self.config.profiles)}
+        self._status: dict = {"monitors": [], "profiles": self.engine.profiles_snapshot()}
         # Seeded with the current time, not zero: the first heartbeat would
         # otherwise measure the gap since the epoch and call it a resume.
         self._last_tick = time.time()
@@ -488,7 +488,13 @@ class Daemon:
         return self._status
 
     def profile_value(self, name: str) -> int:
-        return int(self.config.profiles.get(name, 50))
+        """What applying this profile would mean right now.
+
+        For a dynamic profile that is its schedule read at the current time, so
+        the panel can preview the value before the change is applied.
+        """
+        value = self.config.profile_value(name, self.engine.now())
+        return 50 if value is None else int(value)
 
     def scroll_step(self) -> int:
         return int(self.config["tray"].get("scroll_step", 5))

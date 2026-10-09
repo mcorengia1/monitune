@@ -22,7 +22,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
-from ..config import MODE_AUTO, MODE_PROFILE  # noqa: E402
+from ..config import MODE_AUTO, MODE_PROFILE, PROFILE_DYNAMIC  # noqa: E402
 from ..engine import ALL  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -61,7 +61,8 @@ class Tray:
         self._menu: Gtk.Menu | None = None
         self._scroll_delta = 0
         self._scroll_timer: int | None = None
-        self._profiles: dict[str, int] = {}
+        self._profiles: dict[str, str] = {}  # name -> kind, the menu structure
+        self._profile_items: dict[str, Gtk.MenuItem] = {}
 
         if self._init_xapp():
             self._kind = "xapp"
@@ -149,14 +150,33 @@ class Tray:
     def _on_activate(self, _icon, button, _time) -> None:
         self.controller.toggle_panel()
 
+    @staticmethod
+    def _profile_label(name: str, info: dict) -> str:
+        value = info.get("value")
+        if info.get("kind") == PROFILE_DYNAMIC:
+            return f"   {name} — {value}% (scheduled)"
+        return f"   {name} — {value}%"
+
     def build_menu(self, status: dict) -> None:
-        """(Re)builds the context menu with the current profiles."""
+        """(Re)builds the context menu with the current profiles.
+
+        The structure is rebuilt only when the profiles themselves change;
+        a scheduled profile's drifting number is written into the existing
+        labels instead, so the menu is not thrown away every few minutes.
+        """
         if not self.available:
             return
         profiles = status.get("profiles", {})
-        if profiles == self._profiles and self._menu is not None:
+        structure = {name: info.get("kind") for name, info in profiles.items()}
+
+        if structure == self._profiles and self._menu is not None:
+            for name, item in self._profile_items.items():
+                if name in profiles:
+                    item.set_label(self._profile_label(name, profiles[name]))
             return
-        self._profiles = dict(profiles)
+
+        self._profiles = structure
+        self._profile_items = {}
 
         menu = Gtk.Menu()
 
@@ -164,9 +184,10 @@ class Tray:
         header.set_sensitive(False)
         menu.append(header)
 
-        for name, value in profiles.items():
-            item = Gtk.MenuItem(label=f"   {name} — {value}%")
+        for name, info in profiles.items():
+            item = Gtk.MenuItem(label=self._profile_label(name, info))
             item.connect("activate", self._on_profile, name)
+            self._profile_items[name] = item
             menu.append(item)
 
         menu.append(Gtk.SeparatorMenuItem())

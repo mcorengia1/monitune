@@ -18,6 +18,9 @@ from .config import (
     MODE_AUTO,
     MODE_MANUAL,
     MODE_PROFILE,
+    PROFILE_DYNAMIC,
+    PROFILE_STATIC,
+    REVERT_NEVER,
     REVERT_NEXT_TRANSITION,
     Config,
 )
@@ -114,7 +117,9 @@ class Engine:
 
         if mode == MODE_PROFILE:
             name = entry.get("profile")
-            value = self.config.profiles.get(name)
+            # A dynamic profile resolves against the clock, so this is not a
+            # constant: it is what makes a schedule move on its own.
+            value = self.config.profile_value(name, self.now())
             if value is None:
                 # The profile was deleted: fall back to automatic instead of
                 # failing. The change has to be persisted, or the warning comes
@@ -252,6 +257,13 @@ class Engine:
         entry = self.config.monitor(key)
         policy = revert or self.config.revert_policy(key)
 
+        if revert is None and entry.get("mode") == MODE_PROFILE:
+            if self.config.profile_kind(entry.get("profile")) == PROFILE_DYNAMIC:
+                # A dynamic profile already follows a schedule of its own.
+                # Dropping it at the next sunrise would undo the very thing the
+                # user asked for, so unless they said otherwise, it stays.
+                policy = REVERT_NEVER
+
         if policy != REVERT_NEXT_TRANSITION:
             entry["revert_at"] = None
             return
@@ -357,8 +369,28 @@ class Engine:
         if mode == MODE_AUTO:
             return f"Automatic{suffix}"
         if mode == MODE_PROFILE:
-            return f"Profile {entry.get('profile')}{suffix}"
+            name = entry.get("profile")
+            if self.config.profile_kind(name) == PROFILE_DYNAMIC:
+                return f"Profile {name} · scheduled{suffix}"
+            return f"Profile {name}{suffix}"
         return f"Manual{suffix}"
+
+    def profiles_snapshot(self) -> dict[str, dict]:
+        """Every profile with the value it means right now.
+
+        Resolved here, once, so the panel, the tray icon and the CLI all render
+        the same number without each recomputing a schedule.
+        """
+        now = self.now()
+        snapshot = {}
+        for name in self.config.profiles:
+            entry = self.config.profile(name) or {}
+            snapshot[name] = {
+                "kind": entry.get("kind", PROFILE_STATIC),
+                "value": self.config.profile_value(name, now),
+                "points": self.config.profile_points(name),
+            }
+        return snapshot
 
     def status(self) -> dict:
         """The full state, for the CLI and the interface.
@@ -393,7 +425,7 @@ class Engine:
         event = next_event(self.now(), location["lat"], location["lon"], self.tz)
         return {
             "monitors": monitors,
-            "profiles": dict(self.config.profiles),
+            "profiles": self.profiles_snapshot(),
             "location": dict(location),
             "next_event": event.isoformat() if event else None,
             "error": self.last_error,

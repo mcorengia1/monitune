@@ -29,8 +29,17 @@ MODE_AUTO = "auto"
 MODE_MANUAL = "manual"
 MODE_PROFILE = "profile"
 
+# A profile is either a single number (static) or a schedule that moves through
+# the day on its own (dynamic). See `schedule.py` for the curve itself.
+PROFILE_STATIC = "static"
+PROFILE_DYNAMIC = "dynamic"
+
+# Bumped when the stored shape changes; `migrate` brings older files forward.
+#   1 -> 2: profiles went from a plain int to {"kind", "value" | "points"}.
+SCHEMA_VERSION = 2
+
 DEFAULTS: dict[str, Any] = {
-    "version": 1,
+    "version": SCHEMA_VERSION,
     "location": {"lat": -34.6037, "lon": -58.3816, "tz": "America/Argentina/Buenos_Aires"},
     "transition_minutes": 60,
     "poll_seconds": 300,
@@ -39,7 +48,12 @@ DEFAULTS: dict[str, Any] = {
     # reset itself). Reading costs a DDC round trip, so it is not done often.
     "verify_seconds": 1800,
     "tray": {"enabled": True, "scroll_step": 5, "scroll_target": "all"},
-    "profiles": {"DayLight": 85, "Night": 20, "Movie": 8, "Full": 100},
+    "profiles": {
+        "DayLight": {"kind": PROFILE_STATIC, "value": 85},
+        "Night": {"kind": PROFILE_STATIC, "value": 20},
+        "Movie": {"kind": PROFILE_STATIC, "value": 8},
+        "Full": {"kind": PROFILE_STATIC, "value": 100},
+    },
     "defaults": {
         "revert": REVERT_NEXT_TRANSITION,
         "auto": {"min": 20, "max": 85},
@@ -170,6 +184,61 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return result
 
 
+def normalize_profile(raw: Any) -> dict[str, Any]:
+    """Any stored profile shape, brought to the current one.
+
+    Accepts the v1 form (a bare number) as well as a v2 object, and repairs an
+    object that is missing pieces: this reads a file the user can edit by hand,
+    so a bad profile has to degrade into a usable one rather than break startup.
+    """
+    if isinstance(raw, bool):  # bool is an int; never a brightness
+        raw = None
+    if isinstance(raw, (int, float)):
+        return {"kind": PROFILE_STATIC, "value": max(0, min(100, int(raw)))}
+
+    if not isinstance(raw, dict):
+        log.warning("Unreadable profile %r; treating it as 50%%", raw)
+        return {"kind": PROFILE_STATIC, "value": 50}
+
+    if raw.get("kind") == PROFILE_DYNAMIC:
+        from .schedule import normalize_points, to_stored
+
+        points = to_stored(normalize_points(raw.get("points")))
+        if not points:
+            # A dynamic profile with no usable point has nothing to say; a flat
+            # static one is the honest fallback.
+            log.warning("Dynamic profile with no valid points; making it static")
+            return {"kind": PROFILE_STATIC, "value": 50}
+        return {"kind": PROFILE_DYNAMIC, "points": points}
+
+    try:
+        value = max(0, min(100, int(raw.get("value", 50))))
+    except (TypeError, ValueError):
+        value = 50
+    return {"kind": PROFILE_STATIC, "value": value}
+
+
+def migrate(raw: dict) -> dict:
+    """Brings a stored config forward to `SCHEMA_VERSION`.
+
+    Runs before the defaults are merged in, so the merge only ever sees data in
+    the current shape.
+    """
+    version = raw.get("version", 1)
+    if not isinstance(version, int):
+        version = 1
+
+    profiles = raw.get("profiles")
+    if isinstance(profiles, dict):
+        migrated = {name: normalize_profile(value) for name, value in profiles.items()}
+        if version < SCHEMA_VERSION:
+            log.info("Migrating the configuration from version %s to %s", version, SCHEMA_VERSION)
+        raw["profiles"] = migrated
+
+    raw["version"] = SCHEMA_VERSION
+    return raw
+
+
 def _complete_monitors(monitors: dict) -> dict:
     """Fills every stored monitor with the keys it is missing.
 
@@ -209,7 +278,7 @@ class Config:
             raw = json.loads(path.read_text())
             if not isinstance(raw, dict):
                 raise ValueError("the config is not a JSON object")
-            data = _deep_merge(defaults, raw)
+            data = _deep_merge(defaults, migrate(raw))
             _complete_monitors(data["monitors"])
             return cls(data, path)
         except FileNotFoundError:
@@ -282,6 +351,58 @@ class Config:
     @property
     def default_revert(self) -> str:
         return self.data["defaults"]["revert"]
+
+    # ------------------------------------------------------------- profiles
+
+    def profile(self, name: str) -> dict | None:
+        """A profile in its stored form, or None if there is no such profile."""
+        raw = self.profiles.get(name)
+        return None if raw is None else normalize_profile(raw)
+
+    def profile_kind(self, name: str) -> str:
+        """'static' or 'dynamic'; static for anything unknown."""
+        entry = self.profile(name)
+        return PROFILE_STATIC if entry is None else entry["kind"]
+
+    def profile_value(self, name: str, now) -> int | None:
+        """What a profile means right now, or None if it does not exist.
+
+        A static profile is just its number. A dynamic one is read off its
+        schedule at `now`, which is what makes it move through the day without
+        anyone pinning a new value.
+        """
+        entry = self.profile(name)
+        if entry is None:
+            return None
+        if entry["kind"] == PROFILE_DYNAMIC:
+            from .schedule import minute_of_day, value_at
+
+            return value_at(entry["points"], minute_of_day(now))
+        return int(entry["value"])
+
+    def profile_points(self, name: str) -> list[tuple[int, int]]:
+        """Normalized (minute, brightness) points; empty for a static profile."""
+        entry = self.profile(name)
+        if entry is None or entry["kind"] != PROFILE_DYNAMIC:
+            return []
+        from .schedule import normalize_points
+
+        return normalize_points(entry["points"])
+
+    def set_profile_static(self, name: str, value: int) -> None:
+        self.profiles[name] = {
+            "kind": PROFILE_STATIC,
+            "value": max(0, min(100, int(value))),
+        }
+
+    def set_profile_points(self, name: str, points) -> None:
+        """Stores a dynamic schedule, normalized."""
+        from .schedule import normalize_points, to_stored
+
+        self.profiles[name] = {
+            "kind": PROFILE_DYNAMIC,
+            "points": to_stored(normalize_points(points)),
+        }
 
     def monitor(self, key: str, label: str = "") -> dict:
         """Stored state of a monitor, created from the defaults if it is new."""

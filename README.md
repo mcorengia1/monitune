@@ -17,15 +17,21 @@ image. That means genuinely less light emitted, not just darker pixels.
 
 - **Automatic mode**: recomputes brightness from the solar time at your
   location, with a smooth transition (not a jump) around sunrise and sunset.
-- **Named profiles**: DayLight, Night, Movie and Full ship ready to use, and you
-  can create your own.
+- **Named profiles**, of two kinds. A **fixed** profile is one brightness
+  (DayLight, Night, Movie and Full ship ready to use). A **scheduled** profile
+  is a curve you draw by hand — "07:00 at 85%, 12:00 at 100%, 23:00 at 20%" —
+  and the brightness ramps smoothly from each point to the next, on its own,
+  all day. Four points describe a usable day; add twenty-four if you want to
+  set every hour.
 - **Manual brightness** with a slider, for when you want a specific value.
 - **Every monitor on its own**: one can sit in automatic while the other is
   pinned to a profile. There is an "All" tab as a shortcut, but it does not
   create shared state: afterwards each monitor goes its own way.
 - **Configurable automatic return**: when you pin a manual brightness or a
   profile, you choose whether it stays put forever or returns to automatic by
-  itself at the next light transition.
+  itself at the next light transition. A scheduled profile is the exception: it
+  already follows a timetable of its own, so it stays until you change it
+  unless you ask for a return explicitly.
 - **Survives cable changes**: each monitor is identified by its EDID (make,
   model and serial number), not by the port. Switching from HDMI to DisplayPort,
   moving the cable or rebooting does not lose its settings.
@@ -80,6 +86,7 @@ The panel appears on the screen where the mouse pointer is, and closes with
 
 ```bash
 monitune status                 # state of every monitor
+monitune profiles               # every profile, with its schedule
 monitune profile Night          # apply a profile to all of them
 monitune set 45                 # manual brightness
 monitune adjust -10             # 10% down
@@ -170,7 +177,10 @@ Everything lives in `~/.config/monitune/config.json`, and is edited from
 **Preferences** (the gear in the panel):
 
 - **Monitors**: revert policy and automatic mode range, per monitor.
-- **Profiles**: create, rename, change the value and delete.
+- **Profiles**: create, rename, delete, and switch any of them between a fixed
+  brightness and a schedule. A scheduled profile gets an editor with the curve
+  drawn across the 24 hours, a marker on the current time, and one row per
+  point.
 - **General**: default behaviour, transition length, location and tray icon
   options.
 
@@ -237,10 +247,11 @@ They need no monitors attached.
 |---|---|
 | `ddc.py` | Talks to `ddcutil`; EDID identity and bus caching |
 | `solar.py` | Sunrise and sunset (NOAA, no dependencies) |
-| `curve.py` | Target brightness for the time of day |
+| `curve.py` | Target brightness for the time of day, from the sun |
+| `schedule.py` | Hour-by-hour curves for scheduled profiles |
 | `engine.py` | Per-monitor state, modes and revert policy |
 | `daemon.py` | Scheduler, control socket and interface |
-| `ui/` | Popup panel, tray icon and preferences |
+| `ui/` | Popup panel, tray icon, preferences and the schedule graph |
 
 ## Uninstalling
 

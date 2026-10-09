@@ -17,11 +17,19 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .config import Config, _parse_iso6709, location_for_timezone
+from .config import SCHEMA_VERSION, Config, _parse_iso6709, location_for_timezone
 from .curve import smoothstep, target_brightness
 from .ddc import parse_detect, parse_vcp, _clean_stderr
 from .engine import Engine
 from .ipc import take_request
+from .schedule import (
+    MINUTES_PER_DAY,
+    format_time,
+    normalize_points,
+    parse_time,
+    to_stored,
+    value_at,
+)
 from .solar import events_around, next_event, solar_day
 
 BA = ZoneInfo("America/Argentina/Buenos_Aires")
@@ -202,6 +210,69 @@ def test_ddc_parsing() -> None:
           "a real error survives the filter")
 
 
+# ----------------------------------------------------------------- schedule
+
+
+def test_schedule() -> None:
+    """Dynamic profile curves: the hour-by-hour schedules."""
+    check(parse_time("00:00") == 0, "midnight is minute zero")
+    check(parse_time("07:30") == 450, "07:30 is minute 450")
+    check(parse_time("23:59") == 1439, "the last minute of the day")
+    for bad in ("24:00", "07:60", "7", "noon", "", "-1:00", "07:30:00"):
+        try:
+            parse_time(bad)
+            check(False, f"{bad!r} is rejected")
+        except ValueError:
+            check(True, f"{bad!r} is rejected")
+
+    check(format_time(450) == "07:30", "minutes format back to HH:MM")
+    check(format_time(0) == "00:00", "minute zero formats as midnight")
+
+    # No points at all: the caller has to fall back to something else.
+    check(value_at([], 600) is None, "an empty schedule has no value")
+
+    # A single point means that value all day: there is nothing to ramp to.
+    single = [(9 * 60, 70)]
+    check({value_at(single, m) for m in (0, 540, 1000, 1439)} == {70},
+          "one point holds all day")
+
+    # Two points: exact at the points, monotone in between, and the midpoint is
+    # the average because smoothstep is symmetric.
+    pair = [(6 * 60, 20), (18 * 60, 80)]
+    check(value_at(pair, 6 * 60) == 20, "the first point is exact")
+    check(value_at(pair, 18 * 60) == 80, "the second point is exact")
+    check(value_at(pair, 12 * 60) == 50, "the midpoint is the average")
+    rising = [value_at(pair, m) for m in range(6 * 60, 18 * 60 + 1, 30)]
+    check(rising == sorted(rising), "the ramp between points is monotone")
+
+    # The day is a circle: the segment from the last point to the first one
+    # crosses midnight instead of jumping.
+    night = [(23 * 60, 20), (7 * 60, 85)]
+    check(value_at(night, 23 * 60) == 20, "the late point is exact")
+    check(value_at(night, 7 * 60) == 85, "the early point is exact")
+    check(20 < value_at(night, 3 * 60) < 85, "the value at 03:00 is between the two")
+    crossing = [value_at(night, m % MINUTES_PER_DAY)
+                for m in range(23 * 60, 23 * 60 + 8 * 60 + 1, 20)]
+    check(crossing == sorted(crossing), "the curve is monotone across midnight")
+    check(value_at(night, 15 * 60) < value_at(night, 7 * 60),
+          "the afternoon is on the way down from the morning point")
+
+    # Stored input is cleaned up: sorted, deduplicated, clamped.
+    messy = [
+        {"at": "18:00", "value": 150},
+        {"at": "06:00", "value": -5},
+        {"at": "18:00", "value": 60},
+        {"at": "25:00", "value": 50},
+        {"at": "12:00", "value": "nonsense"},
+    ]
+    normalized = normalize_points(messy)
+    check(normalized == [(360, 0), (1080, 60)],
+          f"malformed points are dropped, sorted and clamped ({normalized})")
+    check(to_stored(normalized) == [{"at": "06:00", "value": 0},
+                                    {"at": "18:00", "value": 60}],
+          "normalized points round-trip to the stored form")
+
+
 # ------------------------------------------------------------------- config
 
 
@@ -209,7 +280,7 @@ def test_config() -> None:
     tmp = Path(tempfile.mkdtemp()) / "config.json"
     config = Config.load(tmp)
     config["transition_minutes"] = 45
-    config.profiles["Test"] = 33
+    config.set_profile_static("Test", 33)
     entry = config.monitor("TST:Model:12345", "Model")
     entry["mode"] = "manual"
     entry["manual_value"] = 42
@@ -217,7 +288,7 @@ def test_config() -> None:
 
     reloaded = Config.load(tmp)
     check(reloaded["transition_minutes"] == 45, "the config survives a save")
-    check(reloaded.profiles["Test"] == 33, "profiles survive")
+    check(reloaded.profile_value("Test", datetime.now()) == 33, "profiles survive")
     check(reloaded.monitor("TST:Model:12345")["manual_value"] == 42,
           "the monitor state survives")
     check(reloaded.monitor("TST:Model:12345")["label"] == "Model", "the label survives")
@@ -256,6 +327,32 @@ def test_config() -> None:
     check(config.revert_policy("X:Y:Z") == "next_transition", "the default policy is inherited")
     config.monitor("X:Y:Z")["revert"] = "never"
     check(config.revert_policy("X:Y:Z") == "never", "the monitor's own policy wins")
+
+    # A version 1 config stored profiles as bare numbers; they come forward as
+    # static profiles without the user doing anything.
+    tmp.write_text(json.dumps({"version": 1, "profiles": {"Night": 20, "Movie": 8}}))
+    migrated = Config.load(tmp)
+    check(migrated["version"] == SCHEMA_VERSION, "the schema version is bumped")
+    check(migrated.profile_kind("Night") == "static", "an old profile becomes static")
+    check(migrated.profile_value("Night", datetime.now()) == 20,
+          "the old profile keeps its value")
+    check(migrated.profile("Movie") == {"kind": "static", "value": 8},
+          "the migrated shape is the current one")
+
+    # A dynamic profile survives a round trip through the file.
+    migrated.set_profile_points("Desk", [(7 * 60, 85), (23 * 60, 20)])
+    migrated.save()
+    back = Config.load(tmp)
+    check(back.profile_kind("Desk") == "dynamic", "a dynamic profile stays dynamic")
+    check(back.profile_points("Desk") == [(420, 85), (1380, 20)],
+          "its points survive the round trip")
+    check(back.profile_value("Desk", datetime(2026, 10, 9, 7, 0)) == 85,
+          "the schedule resolves against the clock")
+
+    # A dynamic profile with nothing usable in it degrades instead of breaking.
+    tmp.write_text(json.dumps({"profiles": {"Broken": {"kind": "dynamic", "points": []}}}))
+    check(Config.load(tmp).profile_kind("Broken") == "static",
+          "a dynamic profile with no points falls back to static")
 
     # Two threads saving at once: there are really two writers (the worker and
     # the Preferences window), and a shared temporary file name used to let one
@@ -336,6 +433,44 @@ def test_engine() -> None:
     # 'all' expands to the detected monitors; with no detection, to none.
     check(engine._resolve_keys(key) == [key], "a specific target resolves to one monitor")
 
+    # A dynamic profile is not a constant: the same profile has to resolve to
+    # different targets at different times of day.
+    config.set_profile_points("Desk", [(7 * 60, 85), (19 * 60, 25)])
+    entry["mode"] = "profile"
+    entry["profile"] = "Desk"
+
+    def at(hour: int, minute: int = 0) -> int:
+        engine.now = lambda: datetime(2026, 10, 9, hour, minute, tzinfo=BA)
+        return engine.target_for(key)
+
+    check(at(7) == 85, "a schedule hits its morning point")
+    check(at(19) == 25, "a schedule hits its evening point")
+    check(at(13) == 55, "a schedule interpolates at midday")
+    check(at(13) != at(17), "the same profile means different things through the day")
+
+    # The value is read off the schedule, so it must stay inside its own range
+    # at every hour, including across midnight.
+    whole_day = [at(hour) for hour in range(24)]
+    check(all(25 <= value <= 85 for value in whole_day),
+          f"a schedule never leaves the range of its points ({min(whole_day)}-{max(whole_day)})")
+
+    # Pinning a dynamic profile must not schedule a revert back to solar: the
+    # schedule is the whole point of it.
+    engine.now = lambda: datetime(2026, 10, 9, 13, 0, tzinfo=BA)
+    engine._schedule_revert(key, None)
+    check(entry["revert_at"] is None, "a dynamic profile is not reverted at sunrise")
+
+    # A static profile still follows the default policy.
+    entry["profile"] = "Night"
+    engine._schedule_revert(key, None)
+    check(entry["revert_at"] is not None, "a static profile still reverts")
+
+    # And an explicit request still wins over that default.
+    entry["profile"] = "Desk"
+    engine._schedule_revert(key, "next_transition")
+    check(entry["revert_at"] is not None,
+          "asking for a revert explicitly overrides the dynamic default")
+
 
 # ----------------------------------------------------------------------- ipc
 
@@ -411,7 +546,14 @@ def test_panel_focus_guard() -> None:
             "profile": None, "brightness": 50, "target": 50, "revert": None,
             "revert_at": None, "description": "Manual · 50%",
         }],
-        "profiles": {"Night": 20},
+        "profiles": {
+            "Night": {"kind": "static", "value": 20, "points": []},
+            "Desk": {
+                "kind": "dynamic",
+                "value": 62,
+                "points": [(7 * 60, 85), (23 * 60, 20)],
+            },
+        },
         "error": None,
     }
 
@@ -420,6 +562,23 @@ def test_panel_focus_guard() -> None:
     panel.show_all()
     while Gtk.events_pending():
         Gtk.main_iteration()
+
+    # Both kinds of profile get a button, and a scheduled one is labelled as
+    # such rather than looking like a fixed value.
+    buttons = panel._tabs[ALL]._profile_buttons
+    check(set(buttons) == {"Night", "Desk"}, "both kinds of profile get a button")
+    labels = []
+
+    def collect(widget):
+        if isinstance(widget, Gtk.Label):
+            labels.append(widget.get_text())
+        elif isinstance(widget, Gtk.Container):
+            for child in widget.get_children():
+                collect(child)
+
+    collect(buttons["Desk"])
+    check(any("62%" in text and "sched" in text for text in labels),
+          f"a scheduled profile shows its current value ({labels})")
 
     combo = panel._tabs[ALL]._revert_combo
     # GTK warns that the popup does not come from a real event; that is expected
@@ -455,6 +614,7 @@ def main() -> int:
     for name, test in [
         ("solar", test_solar),
         ("curve", test_curve),
+        ("schedule", test_schedule),
         ("ddcutil", test_ddc_parsing),
         ("config", test_config),
         ("engine", test_engine),
