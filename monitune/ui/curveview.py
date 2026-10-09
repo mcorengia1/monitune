@@ -40,6 +40,40 @@ SAMPLE_MINUTES = 10
 HIT_RADIUS = 11.0
 POINT_RADIUS = 4.0
 
+# The vertical markers: "now" is dashed, the solar ones are dotted, so they
+# stay apart at a glance without needing a second colour.
+DASHED = [3.0, 3.0]
+DOTTED = [1.0, 3.0]
+
+# How far down a label drops when it cannot share a row with its neighbour.
+LABEL_ROW = 9.0
+
+# Blank space left between two labels on the same row.
+LABEL_GAP = 6.0
+
+
+def stack_labels(boxes, gap: float = LABEL_GAP) -> list[int]:
+    """Puts each label on a row where it does not touch the ones before it.
+
+    `boxes` is (left, width) per label, in drawing order; the result is the row
+    each one goes on. Labels are placed left to right and take the first row
+    with space, so two markers an hour apart sit side by side and two at nearly
+    the same time end up stacked instead of overprinted.
+    """
+    rows: list[float] = []
+    placed = [0] * len(boxes)
+    for index in sorted(range(len(boxes)), key=lambda i: boxes[i][0]):
+        left, width = boxes[index]
+        for row, filled_to in enumerate(rows):
+            if left >= filled_to + gap:
+                rows[row] = left + width
+                placed[index] = row
+                break
+        else:
+            rows.append(left + width)
+            placed[index] = len(rows) - 1
+    return placed
+
 
 class Plot:
     """Where the graph sits inside the widget, and how to map both ways.
@@ -100,6 +134,8 @@ class CurveView(Gtk.DrawingArea):
         super().__init__()
         self._points: list[tuple[int, int]] = []
         self._now: int | None = None
+        self._sunrise: int | None = None
+        self._sunset: int | None = None
         self._editable = False
         self._drag: int | None = None
         self._hover: int | None = None
@@ -128,6 +164,17 @@ class CurveView(Gtk.DrawingArea):
 
     def set_now(self, minute: int | None) -> None:
         self._now = minute
+        self.queue_draw()
+
+    def set_solar(self, sunrise: int | None, sunset: int | None) -> None:
+        """Marks today's sunrise and sunset on the graph.
+
+        A schedule is drawn against the clock, but what it is usually for is
+        the daylight: seeing where the light actually changes is what tells you
+        whether a ramp is in the right place. Either may be None at polar
+        latitudes, where the sun does not necessarily rise or set.
+        """
+        self._sunrise, self._sunset = sunrise, sunset
         self.queue_draw()
 
     def set_editable(self, editable: bool) -> None:
@@ -307,6 +354,7 @@ class CurveView(Gtk.DrawingArea):
             cr.show_text(f"{hour:02d}")
 
         if not self._points:
+            self._draw_markers(cr, plot, fg)
             ink(0.5)
             cr.move_to(plot.PAD_LEFT + 8, plot.PAD_TOP + plot.plot_h / 2)
             cr.show_text(
@@ -340,16 +388,8 @@ class CurveView(Gtk.DrawingArea):
             cr.line_to(*point)
         cr.stroke()
 
-        # Where we are now, behind the points so it never hides one.
-        if self._now is not None:
-            cr.set_line_width(1.5)
-            ink(0.45)
-            cr.set_dash([3.0, 3.0])
-            x = plot.x_for(self._now)
-            cr.move_to(x, plot.PAD_TOP)
-            cr.line_to(x, plot.PAD_TOP + plot.plot_h)
-            cr.stroke()
-            cr.set_dash([])
+        # Sunrise, sunset and now, behind the points so they never hide one.
+        self._draw_markers(cr, plot, fg)
 
         # The points the user actually set. The active one gets a ring, so it
         # is clear which one the arrow keys will move.
@@ -374,6 +414,44 @@ class CurveView(Gtk.DrawingArea):
             self._draw_readout(cr, plot, fg, self._points[active])
 
         return False
+
+    def _draw_markers(self, cr, plot: Plot, fg) -> None:
+        """The vertical lines: sunrise, sunset and the current time."""
+        markers = [
+            (self._sunrise, "sunrise", DOTTED, 0.30),
+            (self._sunset, "sunset", DOTTED, 0.30),
+            (self._now, "now", DASHED, 0.45),
+        ]
+        markers = [m for m in markers if m[0] is not None]
+        if not markers:
+            return
+
+        cr.set_font_size(8)
+        cr.set_line_width(1.0)
+        for minute, _, dash, alpha in markers:
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, alpha)
+            cr.set_dash(dash)
+            x = plot.x_for(minute)
+            cr.move_to(x, plot.PAD_TOP)
+            cr.line_to(x, plot.PAD_TOP + plot.plot_h)
+            cr.stroke()
+        cr.set_dash([])
+
+        # Each line is named, and names that would run into each other are put
+        # on separate rows rather than drawn on top of one another.
+        boxes = []
+        for minute, text, _, _ in markers:
+            width = cr.text_extents(text).width
+            left = plot.x_for(minute) - width / 2
+            left = max(plot.PAD_LEFT, min(plot.width - plot.PAD_RIGHT - width, left))
+            boxes.append((left, width))
+
+        for (left, _), (_, text, _, alpha), row in zip(
+            boxes, markers, stack_labels(boxes)
+        ):
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, alpha + 0.15)
+            cr.move_to(left, plot.PAD_TOP - 4 + row * LABEL_ROW)
+            cr.show_text(text)
 
     @staticmethod
     def _draw_readout(cr, plot: Plot, fg, point) -> None:

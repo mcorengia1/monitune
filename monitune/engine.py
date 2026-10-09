@@ -25,7 +25,7 @@ from .config import (
     Config,
 )
 from .curve import target_brightness
-from .solar import next_event
+from .solar import next_event, solar_day
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +59,19 @@ class Engine:
 
     def now(self) -> datetime:
         return datetime.now(self.tz)
+
+    def solar_minutes(self) -> tuple[int | None, int | None]:
+        """Today's sunrise and sunset, as minutes since midnight.
+
+        Either can be None at polar latitudes, where the sun may not rise or
+        set at all. Used to show where the light changes on a schedule graph.
+        """
+        location = self.config["location"]
+        day = solar_day(self.now().date(), location["lat"], location["lon"], self.tz)
+        return (
+            None if day.sunrise is None else day.sunrise.hour * 60 + day.sunrise.minute,
+            None if day.sunset is None else day.sunset.hour * 60 + day.sunset.minute,
+        )
 
     # ------------------------------------------------------------ detection
 

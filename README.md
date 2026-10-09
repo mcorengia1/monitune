@@ -183,9 +183,10 @@ Everything lives in `~/.config/monitune/config.json`, and is edited from
 
   A scheduled profile is edited on the graph itself: **drag a point** to move
   it, **click an empty spot** to add one, **right-click a point** to remove it,
-  and the arrow keys nudge whichever point is selected. A marker shows where
-  the current time falls on the curve. Each point also gets a row underneath
-  for setting an exact hour, minute and brightness.
+  and the arrow keys nudge whichever point is selected. Three vertical markers
+  show where the current time, sunrise and sunset fall on the curve, so a ramp
+  can be lined up against the daylight it is meant to follow. Each point also
+  gets a row underneath for setting an exact hour, minute and brightness.
 
   Points keep their order — one cannot be dragged past its neighbours — so two
   of them can never land on the same minute.

@@ -383,6 +383,7 @@ class SettingsWindow(Gtk.Window):
         curve.set_editable(True)
         curve.set_points(points)
         curve.set_now(minute_of_day(self._now()))
+        curve.set_solar(*self.controller.engine.solar_minutes())
         curve.connect("points-changed", self._on_curve_changed, name)
         curve.connect("point-preview", self._on_curve_preview)
         self._curves[name] = curve

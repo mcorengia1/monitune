@@ -663,6 +663,18 @@ def test_curve_geometry() -> None:
     check(near == 1, f"a click close to a point still grabs it ({near})")
     check(plot.hit([], 10.0, 10.0) is None, "an empty schedule has nothing to hit")
 
+    # The names of the vertical markers: sunrise, sunset and now. Two that
+    # would overprint go on separate rows instead.
+    from .ui.curveview import stack_labels
+
+    check(stack_labels([(0, 30), (100, 30), (200, 30)]) == [0, 0, 0],
+          "labels that clear each other share one row")
+    rows = stack_labels([(0, 30), (20, 30), (40, 30)])
+    check(rows == [0, 1, 0], f"a label that would overlap drops a row ({rows})")
+    check(stack_labels([(100, 30), (0, 30), (50, 30)]) == [0, 0, 0],
+          "labels are laid out left to right, whatever order they come in")
+    check(stack_labels([]) == [], "no markers, no rows")
+
 
 def test_schedule_editor() -> None:
     """The schedule editor: the rows, the graph and what gets saved.
@@ -682,6 +694,7 @@ def test_schedule_editor() -> None:
 
     class _Engine:
         def now(self): return datetime(2026, 10, 9, 15, 30)
+        def solar_minutes(self): return 6 * 60 + 19, 19 * 60 + 2
 
     class _Controller:
         def __init__(self):
