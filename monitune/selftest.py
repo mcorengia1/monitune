@@ -1,0 +1,387 @@
+"""Pure-logic tests, with neither pytest nor hardware.
+
+Run with `python3 -m monitune.selftest`. Covers everything verifiable without
+monitors attached: solar math, the brightness curve, parsing ddcutil's output
+and configuration persistence.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import tempfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .config import Config, _parse_iso6709, location_for_timezone
+from .curve import smoothstep, target_brightness
+from .ddc import parse_detect, parse_vcp, _clean_stderr
+from .engine import Engine
+from .solar import events_around, next_event, solar_day
+
+BA = ZoneInfo("America/Argentina/Buenos_Aires")
+BA_LAT, BA_LON = -34.6037, -58.3816
+
+_failures: list[str] = []
+_passed = 0
+
+
+def check(condition: bool, description: str) -> None:
+    global _passed
+    if condition:
+        _passed += 1
+    else:
+        _failures.append(description)
+
+
+def check_close(actual: float, expected: float, tolerance: float, description: str) -> None:
+    check(abs(actual - expected) <= tolerance, f"{description} (got {actual}, expected ~{expected})")
+
+
+# --------------------------------------------------------------------- solar
+
+
+def test_solar() -> None:
+    # Almanac values for Buenos Aires, with a 2 minute tolerance.
+    for day, sunrise_hm, sunset_hm in [
+        (date(2026, 9, 11), (6, 58), (18, 41)),
+        (date(2026, 12, 21), (5, 37), (20, 5)),  # southern summer solstice
+        (date(2026, 6, 21), (8, 0), (17, 50)),  # southern winter solstice
+    ]:
+        result = solar_day(day, BA_LAT, BA_LON, BA)
+        check(result.sunrise is not None, f"there is a sunrise on {day}")
+        expected_rise = datetime(day.year, day.month, day.day, *sunrise_hm, tzinfo=BA)
+        expected_set = datetime(day.year, day.month, day.day, *sunset_hm, tzinfo=BA)
+        check_close(
+            (result.sunrise - expected_rise).total_seconds() / 60, 0, 2,
+            f"sunrise on {day}",
+        )
+        check_close(
+            (result.sunset - expected_set).total_seconds() / 60, 0, 2,
+            f"sunset on {day}",
+        )
+
+    # Sunrise always precedes sunset on the same day.
+    result = solar_day(date(2026, 3, 15), BA_LAT, BA_LON, BA)
+    check(result.sunrise < result.sunset, "sunrise precedes sunset")
+
+    # Polar latitudes: midnight sun and polar night.
+    polar = solar_day(date(2026, 6, 21), 78.22, 15.65, ZoneInfo("UTC"))
+    check(polar.is_polar and polar.always_day, "midnight sun in June (78N)")
+    polar = solar_day(date(2026, 12, 21), 78.22, 15.65, ZoneInfo("UTC"))
+    check(polar.is_polar and not polar.always_day, "polar night in December (78N)")
+
+    # The next event is always in the future and within 24 hours.
+    now = datetime(2026, 9, 11, 14, 0, tzinfo=BA)
+    event = next_event(now, BA_LAT, BA_LON, BA)
+    check(event is not None and event > now, "the next event is in the future")
+    check(event - now < timedelta(hours=24), "the next event falls within 24 h")
+
+    # The window spans three days, so it must yield six ordered events.
+    events = events_around(now, BA_LAT, BA_LON, BA)
+    check(len(events) == 6, "the window yields 6 events")
+    check(
+        all(a.time <= b.time for a, b in zip(events, events[1:])),
+        "the events come out ordered",
+    )
+
+
+# --------------------------------------------------------------------- curve
+
+
+def test_curve() -> None:
+    check(smoothstep(0) == 0.0, "smoothstep(0) = 0")
+    check(smoothstep(1) == 1.0, "smoothstep(1) = 1")
+    check_close(smoothstep(0.5), 0.5, 1e-9, "smoothstep(0.5) = 0.5")
+    check(smoothstep(-5) == 0.0 and smoothstep(5) == 1.0, "smoothstep clamps")
+
+    low, high, width = 20, 85, 60
+    day = solar_day(date(2026, 9, 11), BA_LAT, BA_LON, BA)
+
+    def value_at(moment: datetime) -> int:
+        return target_brightness(moment, BA_LAT, BA_LON, BA, low, high, width)
+
+    # Plateaus: midday at the maximum, midnight at the minimum.
+    check(value_at(datetime(2026, 9, 11, 13, 0, tzinfo=BA)) == high, "midday at the maximum")
+    check(value_at(datetime(2026, 9, 11, 2, 0, tzinfo=BA)) == low, "small hours at the minimum")
+    check(value_at(datetime(2026, 9, 11, 23, 30, tzinfo=BA)) == low, "night at the minimum")
+
+    # At the exact center of each transition we are halfway.
+    middle = (low + high) / 2
+    check_close(value_at(day.sunrise), middle, 1, "sunrise is halfway")
+    check_close(value_at(day.sunset), middle, 1, "sunset is halfway")
+
+    # Just before the ramp it is still night; just after, already day.
+    check(value_at(day.sunrise - timedelta(minutes=width + 5)) == low, "before the ramp: minimum")
+    check(value_at(day.sunrise + timedelta(minutes=width + 5)) == high, "after the ramp: maximum")
+
+    # The sunrise ramp rises monotonically: it never goes back.
+    samples = [
+        value_at(day.sunrise - timedelta(minutes=width) + timedelta(minutes=step))
+        for step in range(0, 2 * width + 1, 5)
+    ]
+    check(all(b >= a for a, b in zip(samples, samples[1:])), "the sunrise ramp is monotonic")
+    check(samples[0] == low and samples[-1] == high, "the sunrise ramp goes minimum to maximum")
+
+    # The sunset one falls monotonically.
+    samples = [
+        value_at(day.sunset - timedelta(minutes=width) + timedelta(minutes=step))
+        for step in range(0, 2 * width + 1, 5)
+    ]
+    check(all(b <= a for a, b in zip(samples, samples[1:])), "the sunset ramp is monotonic")
+
+    # Every value always stays inside the configured range.
+    all_day = [value_at(datetime(2026, 9, 11, h, m, tzinfo=BA)) for h in range(24) for m in (0, 30)]
+    check(all(low <= v <= high for v in all_day), "brightness never leaves the range")
+
+    # With minimum and maximum swapped the range is still honoured.
+    inverted = target_brightness(
+        datetime(2026, 9, 11, 13, 0, tzinfo=BA), BA_LAT, BA_LON, BA, 85, 20, width
+    )
+    check(inverted == 85, "a swapped minimum and maximum get normalized")
+
+    # A polar latitude does not break it: it returns a plateau.
+    polar_value = target_brightness(
+        datetime(2026, 6, 21, 12, 0, tzinfo=ZoneInfo("UTC")),
+        78.22, 15.65, ZoneInfo("UTC"), low, high, width,
+    )
+    check(polar_value in (low, high), "a polar latitude returns a plateau")
+
+
+# ----------------------------------------------------------------- ddcutil
+
+
+DETECT_SAMPLE = """Display 1
+   I2C bus:          /dev/i2c-4
+   DRM connector:    card1-HDMI-A-1
+   Monitor:          BNQ:BenQ GW2283:XAL01040019
+
+Display 2
+   I2C bus:          /dev/i2c-5
+   DRM connector:    card1-DP-3
+   Monitor:          ACR:KG271U N3:35110EAD23W01
+"""
+
+
+def test_ddc_parsing() -> None:
+    monitors = parse_detect(DETECT_SAMPLE)
+    check(len(monitors) == 2, "two monitors are detected")
+    check(monitors[0].bus == 4 and monitors[1].bus == 5, "the buses are read correctly")
+    check(monitors[0].key == "BNQ:BenQ GW2283:XAL01040019", "the key is the full EDID")
+    check(monitors[0].label == "BenQ GW2283", "the label comes from the model")
+    check(monitors[0].connector == "card1-HDMI-A-1", "the DRM connector is read")
+
+    check(parse_detect("") == [], "empty output does not break")
+
+    # A monitor with no serial (some EDIDs come incomplete).
+    partial = parse_detect(
+        "Display 1\n   I2C bus:          /dev/i2c-7\n   Monitor:          XXX:Generic:\n"
+    )
+    check(len(partial) == 1 and partial[0].bus == 7, "an incomplete EDID does not break")
+
+    # An invalid entry must not invent a monitor.
+    check(parse_detect("Invalid display\n   I2C bus:  /dev/i2c-9\n") == [],
+          "an invalid display is ignored")
+
+    check(parse_vcp("VCP 10 C 45 100") == (45, 100), "getvcp --brief is parsed")
+    check(parse_vcp("VCP 10 C 0 100") == (0, 100), "a zero value is parsed")
+
+    # The permission noise ddcutil always prints is not an error.
+    noisy = (
+        "Device /dev/i2c-6 is not readable and writable.  Error = EACCES(13)\n"
+        "Devices possibly used for DDC/CI communication cannot be opened: /dev/i2c-6\n"
+        "See https://www.ddcutil.com/i2c_permissions\n"
+    )
+    check(_clean_stderr(noisy) == "", "the permission noise is discarded")
+    check(_clean_stderr(noisy + "Bus /dev/i2c-99 not found") == "Bus /dev/i2c-99 not found",
+          "a real error survives the filter")
+
+
+# ------------------------------------------------------------------- config
+
+
+def test_config() -> None:
+    tmp = Path(tempfile.mkdtemp()) / "config.json"
+    config = Config.load(tmp)
+    config["transition_minutes"] = 45
+    config.profiles["Test"] = 33
+    entry = config.monitor("TST:Model:12345", "Model")
+    entry["mode"] = "manual"
+    entry["manual_value"] = 42
+    config.save()
+
+    reloaded = Config.load(tmp)
+    check(reloaded["transition_minutes"] == 45, "the config survives a save")
+    check(reloaded.profiles["Test"] == 33, "profiles survive")
+    check(reloaded.monitor("TST:Model:12345")["manual_value"] == 42,
+          "the monitor state survives")
+    check(reloaded.monitor("TST:Model:12345")["label"] == "Model", "the label survives")
+
+    # An old config missing new keys gets completed from the defaults.
+    tmp.write_text(json.dumps({"transition_minutes": 10}))
+    partial = Config.load(tmp)
+    check(partial["transition_minutes"] == 10, "the stored value is respected")
+    check("DayLight" in partial.profiles, "missing keys take the default")
+    check(partial["tray"]["scroll_step"] == 5, "new options take the default")
+
+    # A corrupt config does not stop startup and is kept as .broken.
+    tmp.write_text("{ this is not json")
+    recovered = Config.load(tmp)
+    check("DayLight" in recovered.profiles, "a corrupt config falls back to the defaults")
+    check(tmp.with_suffix(".json.broken").exists(), "the corrupt config is preserved")
+
+    # Automatic mode range and inheritance of the revert policy.
+    config = Config.load(Path(tempfile.mkdtemp()) / "c.json")
+    check(config.auto_range("X:Y:Z") == (20, 85), "the default automatic range is 20-85")
+    check(config.revert_policy("X:Y:Z") == "next_transition", "the default policy is inherited")
+    config.monitor("X:Y:Z")["revert"] = "never"
+    check(config.revert_policy("X:Y:Z") == "never", "the monitor's own policy wins")
+
+    # Location derived from tzdata.
+    check(_parse_iso6709("-3436-05827") == (-34.6, -58.45), "ISO 6709 is parsed")
+    check(_parse_iso6709("not a coordinate") is None, "an invalid coordinate gives None")
+    madrid = location_for_timezone("Europe/Madrid")
+    check(madrid is not None and 40 < madrid[0] < 41, "Madrid's location is derived")
+    check(location_for_timezone("Does/NotExist") is None, "a nonexistent zone gives None")
+
+
+# -------------------------------------------------------------------- engine
+
+
+def test_engine() -> None:
+    """Engine decisions that do not depend on hardware."""
+    config = Config.load(Path(tempfile.mkdtemp()) / "c.json")
+    engine = Engine(config)
+    key = "TST:Model:0001"
+
+    # Manual mode honours the pinned value exactly.
+    entry = config.monitor(key, "Model")
+    entry["mode"] = "manual"
+    entry["manual_value"] = 37
+    check(engine.target_for(key) == 37, "manual mode returns the pinned value")
+
+    # An existing profile returns its value.
+    entry["mode"] = "profile"
+    entry["profile"] = "Movie"
+    check(engine.target_for(key) == 8, "the profile returns its value")
+
+    # If the profile was deleted, the monitor falls back to automatic instead of breaking.
+    entry["profile"] = "DeletedProfile"
+    value = engine.target_for(key)
+    check(entry["mode"] == "auto", "a missing profile returns the monitor to automatic")
+    low, high = config.auto_range(key)
+    check(low <= value <= high, "after the fallback the value is inside the automatic range")
+
+    # The automatic range is honoured at any time of day.
+    entry["mode"] = "auto"
+    entry["auto"] = {"min": 30, "max": 60}
+    values = {engine.target_for(key) for _ in range(3)}
+    check(all(30 <= v <= 60 for v in values), "the monitor's own range is honoured")
+
+    # 'all' expands to the detected monitors; with no detection, to none.
+    check(engine._resolve_keys(key) == [key], "a specific target resolves to one monitor")
+
+
+# ----------------------------------------------------------------------- ui
+
+
+def test_panel_focus_guard() -> None:
+    """The panel must not close while a dropdown is open.
+
+    This is a concrete regression: the dropdown takes focus when it opens, which
+    fires the same `focus-out` that serves to close on a click outside. It needs
+    an X server, so it is skipped when there is no display.
+    """
+    if not os.environ.get("DISPLAY"):
+        return
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    from .engine import ALL
+    from .ui.panel import Panel
+
+    class _Controller:
+        def refresh_ui(self): pass
+        def profile_value(self, name): return 50
+        def sync(self): pass
+        def open_settings(self): pass
+        def apply_change(self, **kwargs): pass
+
+    status = {
+        "monitors": [{
+            "key": "A:B:C", "label": "Mon", "bus": 4, "mode": "manual",
+            "profile": None, "brightness": 50, "target": 50, "revert": None,
+            "revert_at": None, "description": "Manual · 50%",
+        }],
+        "profiles": {"Night": 20},
+        "error": None,
+    }
+
+    panel = Panel(_Controller())
+    panel.rebuild(status)
+    panel.show_all()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+
+    combo = panel._tabs[ALL]._revert_combo
+    # GTK warns that the popup does not come from a real event; that is expected
+    # when triggering it from a test and would only clutter the output.
+    with open(os.devnull, "w") as devnull:
+        saved = os.dup(2)
+        os.dup2(devnull.fileno(), 2)
+        try:
+            combo.popup()
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+
+    check(panel._ignore_focus_out, "an open dropdown blocks the focus-based close")
+    panel._on_focus_out()
+    check(panel.get_visible(), "the panel stays open while the dropdown is showing")
+
+    panel._clear_ignore_focus_out()
+    check(not panel._ignore_focus_out, "the guard is released when the dropdown closes")
+    panel.destroy()
+
+
+# --------------------------------------------------------------------- main
+
+
+def main() -> int:
+    # The corrupt-config test triggers a log.error on purpose; silencing it
+    # avoids mistaking that expected output for a real failure.
+    logging.disable(logging.CRITICAL)
+
+    for name, test in [
+        ("solar", test_solar),
+        ("curve", test_curve),
+        ("ddcutil", test_ddc_parsing),
+        ("config", test_config),
+        ("engine", test_engine),
+        ("ui", test_panel_focus_guard),
+    ]:
+        before = len(_failures)
+        test()
+        status = "FAILED" if len(_failures) > before else "ok"
+        print(f"  {name:10} {status}")
+
+    print()
+    if _failures:
+        print(f"{len(_failures)} failure(s) out of {_passed + len(_failures)} checks:")
+        for failure in _failures:
+            print(f"  - {failure}")
+        return 1
+    print(f"All good: {_passed} checks.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <!-- Bookmark: a saved profile is active -->
+    <path d="M4 1.2h8a1.2 1.2 0 0 1 1.2 1.2v12.4L8 11.4l-5.2 3.4V2.4A1.2 1.2 0 0 1 4 1.2z"/>
+  </g>
+</svg>

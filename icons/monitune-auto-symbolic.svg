@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <!-- Sun with rays: brightness follows the solar cycle -->
+    <circle cx="8" cy="8" r="3.1"/>
+    <path d="M7.3 0.6h1.4v2.3H7.3zm0 12.5h1.4v2.3H7.3zM0.6 7.3h2.3v1.4H0.6zm12.5 0h2.3v1.4h-2.3z"/>
+    <path d="M2.6 3.6l1-1 1.7 1.6-1 1zm8.1 8.1l1-1 1.7 1.6-1 1zm2.7-9.1l1 1-1.6 1.7-1-1zm-8.1 8.1l1 1-1.6 1.7-1-1z"/>
+  </g>
+</svg>
