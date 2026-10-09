@@ -23,10 +23,13 @@ from .ddc import parse_detect, parse_vcp, _clean_stderr
 from .engine import Engine
 from .ipc import take_request
 from .schedule import (
+    MINUTE_STEP,
     MINUTES_PER_DAY,
     format_time,
     normalize_points,
     parse_time,
+    point_window,
+    snap_minute,
     to_stored,
     value_at,
 )
@@ -271,6 +274,27 @@ def test_schedule() -> None:
     check(to_stored(normalized) == [{"at": "06:00", "value": 0},
                                     {"at": "18:00", "value": 60}],
           "normalized points round-trip to the stored form")
+
+    # The editing grid: what dragging and the arrow keys move a point along.
+    check(snap_minute(7 * 60 + 13) == 7 * 60 + 15, "a minute snaps to the grid")
+    check(snap_minute(1439) == MINUTES_PER_DAY - 1,
+          "the last minute of the day snaps to itself, not past midnight")
+    check(snap_minute(-30) == 0 and snap_minute(99999) == MINUTES_PER_DAY - 1,
+          "snapping clamps to the day")
+    check(snap_minute(7 * 60 + 13) % MINUTE_STEP == 0, "the grid step is honoured")
+
+    # Points keep their order, which is what makes two of them on the same
+    # minute impossible instead of something to detect and report.
+    day = [(0, 50), (420, 85), (720, 100)]
+    windows = [point_window(day, index) for index in range(3)]
+    check(windows == [(0, 419), (1, 719), (421, MINUTES_PER_DAY - 1)],
+          f"a point may move up to, but not onto, its neighbours ({windows})")
+    check(point_window([(100, 5)], 0) == (0, MINUTES_PER_DAY - 1),
+          "a lone point owns the whole day")
+    check(point_window([(100, 5), (101, 9)], 1) == (101, MINUTES_PER_DAY - 1),
+          "a point wedged against its neighbour can still move outwards")
+    check(point_window([(100, 5), (101, 9), (102, 1)], 1) == (101, 101),
+          "a point with no room either side stays where it is")
 
 
 # ------------------------------------------------------------------- config
@@ -603,22 +627,53 @@ def test_panel_focus_guard() -> None:
     panel.destroy()
 
 
-def test_schedule_editor() -> None:
-    """Editing a schedule point, which fires its handler more than once.
+def test_curve_geometry() -> None:
+    """The arithmetic the editable graph does, without needing a display.
 
-    The time entry is connected to both "activate" and "focus-out-event", so
-    one edit runs the handler twice, and a modal warning delivers a further
-    focus-out while it is up. Both used to misfire: the second pass found the
-    time it had just written and reported a collision with itself, and a real
-    collision stacked dialogs without end.
+    Every drag and click goes through these two mappings, so they are worth
+    pinning down on their own: a point has to come back to the pixel it was
+    drawn at, or dragging would creep.
+    """
+    from .ui.curveview import Plot
+
+    plot = Plot(400, 170)
+    for minute in (0, 5, 420, 719, MINUTES_PER_DAY - 1):
+        back = plot.minute_for(plot.x_for(minute))
+        check(abs(back - minute) <= 2,
+              f"minute {minute} survives the round trip to a pixel ({back})")
+    for value in (0, 1, 50, 99, 100):
+        back = plot.value_for(plot.y_for(value))
+        check(abs(back - value) <= 1,
+              f"{value}% survives the round trip to a pixel ({back})")
+
+    check(plot.minute_for(-1000) == 0 and plot.minute_for(99999) == MINUTES_PER_DAY - 1,
+          "a pointer outside the graph still maps into the day")
+    check(plot.value_for(-1000) == 100 and plot.value_for(99999) == 0,
+          "a pointer above or below the graph clamps to the range")
+    check(plot.y_for(100) < plot.y_for(0), "brighter is drawn higher up")
+
+    # Hit testing: what decides whether a click grabs a point or adds one.
+    points = [(0, 50), (420, 85), (720, 20)]
+    for index, (minute, value) in enumerate(points):
+        found = plot.hit(points, plot.x_for(minute), plot.y_for(value))
+        check(found == index, f"a click on point {index} finds it ({found})")
+    check(plot.hit(points, plot.x_for(600), plot.y_for(0)) is None,
+          "a click on empty space finds no point, so it adds one")
+    near = plot.hit(points, plot.x_for(430), plot.y_for(84))
+    check(near == 1, f"a click close to a point still grabs it ({near})")
+    check(plot.hit([], 10.0, 10.0) is None, "an empty schedule has nothing to hit")
+
+
+def test_schedule_editor() -> None:
+    """The schedule editor: the rows, the graph and what gets saved.
+
+    The design is what makes this testable in one pass: the rows *are* the
+    schedule, read in order, and a point cannot cross its neighbours. So there
+    is no stale row to guard against, no duplicate time to reject and no
+    warning dialog in the path at all.
     """
     if not os.environ.get("DISPLAY"):
         return
-
-    import gi
-
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
 
     from .ui.settings import SettingsWindow
 
@@ -631,67 +686,120 @@ def test_schedule_editor() -> None:
     class _Controller:
         def __init__(self):
             self.config, self.engine = config, _Engine()
+            self.saves = 0
         def status_snapshot(self):
             return {"monitors": [], "profiles": {}, "next_event": None}
-        def save_config(self): pass
+        def save_config(self): self.saves += 1
         def reapply(self): pass
         def refresh_ui(self): pass
         def profile_value(self, name): return 50
 
-    window = SettingsWindow(_Controller())
+    controller = _Controller()
+    window = SettingsWindow(controller)
     warnings: list[str] = []
-    # A real dialog would block; what matters is how often it is raised, and
-    # that the focus-out it causes does not raise another.
-    window._warn = lambda message: (
-        warnings.append(message),
-        window._on_point_time(field, "Desk", 12 * 60),
-    ) and None
+    window._warn = warnings.append  # a real dialog would block the test
 
-    window._expanded.add("Desk")
+    window._selected_profile = "Desk"
     window.refresh()
 
-    def find_entries(widget, found):
-        if isinstance(widget, Gtk.Entry):
-            found.append(widget)
-        elif isinstance(widget, Gtk.Container):
-            for child in widget.get_children():
-                find_entries(child, found)
-        return found
+    check(len(window._point_rows) == 2,
+          f"the editor shows one row per point ({len(window._point_rows)})")
+    check("Desk" in window._curves, "the selected profile gets a graph")
 
-    fields = [e for e in find_entries(window._profiles_page, []) if ":" in e.get_text()]
-    check(len(fields) == 2, f"the schedule editor shows one row per point ({len(fields)})")
-    field = fields[-1]  # the 12:00 row
+    hour_spin, minute_spin, value_spin = window._point_rows[1]
+    check((hour_spin.get_value(), minute_spin.get_value()) == (12, 0),
+          "the row shows its point's time")
+    check(hour_spin.get_editable() and hour_spin.get_numeric(),
+          "the time is typed as plain numbers, so there is no format to parse")
 
-    # Moving a point: the handler runs twice for the one edit.
-    field.set_text("18:00")
-    window._on_point_time(field, "Desk", 12 * 60)  # activate
-    window._on_point_time(field, "Desk", 12 * 60)  # focus-out, same stale minute
+    # Moving a point, twice in a row. The second edit used to be the broken
+    # one: the row's identity went stale as soon as its time changed.
+    hour_spin.set_value(18)
     check(config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
-          "a point moves to the time that was typed")
-    check(not warnings, f"moving a point warns about nothing ({warnings})")
+          "moving a point saves it")
+    hour_spin.set_value(20)
+    check(config.profile_points("Desk") == [(0, 50), (20 * 60, 50)],
+          "the same row can be moved again")
+    minute_spin.set_value(30)
+    check(config.profile_points("Desk") == [(0, 50), (20 * 60 + 30, 50)],
+          "and its minute moves on its own")
+    value_spin.set_value(30)
+    check(config.profile_points("Desk") == [(0, 50), (20 * 60 + 30, 30)],
+          "changing a brightness saves it")
+    check(not warnings, f"ordinary edits warn about nothing ({warnings})")
 
-    # A genuine collision: one complaint, nothing changed, the old time back.
-    field.set_text("00:00")
-    window._on_point_time(field, "Desk", 18 * 60)
-    check(len(warnings) == 1, f"a real collision warns exactly once ({len(warnings)})")
-    check(config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
-          "a rejected time leaves the schedule alone")
-    check(field.get_text() == "18:00", "a rejected time is put back in the field")
+    # A collision cannot be expressed: a point is held short of its neighbour.
+    first_hour = window._point_rows[0][0]
+    first_hour.set_value(22)
+    check(config.profile_points("Desk") == [(20 * 60 + 29, 50), (20 * 60 + 30, 30)],
+          f"a point stops one minute short of its neighbour "
+          f"({config.profile_points('Desk')})")
+    check(not warnings, "a point that cannot move further says nothing")
 
-    # An unparseable time is refused the same way.
-    warnings.clear()
-    field.set_text("25:99")
-    window._on_point_time(field, "Desk", 18 * 60)
-    check(len(warnings) == 1, f"an invalid time warns exactly once ({len(warnings)})")
-    check(field.get_text() == "18:00", "an invalid time is put back too")
+    # The graph: dragging previews into the rows without saving, and releasing
+    # saves. A drag cannot add or remove points, so the rows stay put.
+    config.set_profile_points("Desk", [(0, 50), (12 * 60, 50)])
+    window._build_detail()
+    curve = window._curves["Desk"]
+    hour_spin, minute_spin, value_spin = window._point_rows[1]
 
-    # A row left over from an earlier layout must not resurrect its point.
-    warnings.clear()
-    window._on_point_time(field, "Desk", 7 * 60)  # no point at 07:00 any more
-    check(not warnings and config.profile_points("Desk") == [(0, 50), (18 * 60, 50)],
-          "a stale row does nothing at all")
+    curve.emit("point-preview", 1, 14 * 60 + 35, 70)
+    check((hour_spin.get_value(), minute_spin.get_value(), value_spin.get_value())
+          == (14, 35, 70),
+          "a drag in progress shows up in the row")
+    check(config.profile_points("Desk") == [(0, 50), (12 * 60, 50)],
+          "a drag in progress saves nothing")
+
+    curve.emit("points-changed", [(0, 50), (14 * 60, 70)])
+    check(config.profile_points("Desk") == [(0, 50), (14 * 60, 70)],
+          "releasing the point saves it")
+
+    # Adding and removing points, which is the case that does rebuild the rows.
+    before = len(window._point_rows)
+    window._on_add_point(None, "Desk")
+    window._on_detail_idle()  # the rebuild is deferred; run it now
+    check(len(window._point_rows) == before + 1,
+          f"adding a point adds a row ({len(window._point_rows)})")
+    check(len(config.profile_points("Desk")) == 3, "adding a point saves it")
+
+    window._on_delete_point(None, "Desk", 0)
+    window._on_detail_idle()
+    check(len(config.profile_points("Desk")) == 2, "removing a point saves that too")
+    check(not warnings, f"adding and removing points warns about nothing ({warnings})")
+
+    # The floor: a schedule with no points would mean nothing.
+    config.set_profile_points("Desk", [(9 * 60, 40)])
+    window._build_detail()
+    window._on_delete_point(None, "Desk", 0)
+    check(config.profile_points("Desk") == [(9 * 60, 40)],
+          "the last point of a schedule cannot be removed")
+    check(len(warnings) == 1, f"and that is explained once ({warnings})")
+    curve = window._curves["Desk"]
+    curve._points = [(9 * 60, 40)]
+    curve._remove(0)
+    check(config.profile_points("Desk") == [(9 * 60, 40)],
+          "the graph refuses to remove it either")
+
+    # Switching kinds keeps the brightness the profile means right now.
+    window._selected_profile = "Desk"
+    config.set_profile_points("Desk", [(0, 80), (12 * 60, 80)])
+    window._build_detail()
+    window._on_kind_changed(_FakeCombo(0), "Desk")  # back to fixed
+    check(config.profile_kind("Desk") == "static", "the profile becomes fixed")
+    check(config.profile_value("Desk", datetime(2026, 10, 9, 15, 30)) == 80,
+          "and keeps the brightness the schedule meant")
 
     window.destroy()
+
+
+class _FakeCombo:
+    """Just enough of a Gtk.ComboBoxText for the kind handler."""
+
+    def __init__(self, index: int):
+        self._index = index
+
+    def get_active(self) -> int:
+        return self._index
 
 
 # --------------------------------------------------------------------- main
@@ -711,6 +819,7 @@ def main() -> int:
         ("engine", test_engine),
         ("ipc", test_ipc_framing),
         ("ui", test_panel_focus_guard),
+        ("geometry", test_curve_geometry),
         ("editor", test_schedule_editor),
     ]:
         before = len(_failures)

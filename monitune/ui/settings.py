@@ -9,7 +9,7 @@ from __future__ import annotations
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
 from ..config import (  # noqa: E402
     PROFILE_DYNAMIC,
@@ -18,7 +18,7 @@ from ..config import (  # noqa: E402
     REVERT_NEXT_TRANSITION,
 )
 from ..engine import ALL  # noqa: E402
-from ..schedule import format_time, minute_of_day, parse_time  # noqa: E402
+from ..schedule import MINUTE_STEP, minute_of_day, point_window  # noqa: E402
 from .curveview import CurveView  # noqa: E402
 from .style import install_css  # noqa: E402
 
@@ -80,18 +80,22 @@ class SettingsWindow(Gtk.Window):
         super().__init__(title="Monitune Preferences")
         self.controller = controller
         install_css()
-        self.set_default_size(520, 560)
+        self.set_default_size(720, 620)
         self.set_border_width(0)
         self.connect("delete-event", self._on_close)
 
-        # Which schedules the user has open, and the graph of each one. Kept
-        # across rebuilds so editing a point does not collapse the editor.
-        self._expanded: set[str] = set()
+        # Which profile the editor on the right is showing. Kept across
+        # rebuilds, so saving a point does not send the user back to the top.
+        self._selected_profile: str | None = None
+        self._list_names: list[str] = []
         self._refresh_pending = False
-        # Guards the point-time handler against being re-entered by the
-        # focus-out that a modal warning triggers.
-        self._editing_point = False
+        self._detail_pending = False
         self._curves: dict[str, CurveView] = {}
+        # The live widgets of the schedule being edited, in point order.
+        self._point_rows: list[tuple[Gtk.SpinButton, ...]] = []
+        # Set while the editor is being filled from saved data, so writing a
+        # value into a spin button does not read as the user changing it.
+        self._syncing = False
 
         self._notebook = Gtk.Notebook()
         self._notebook.set_border_width(10)
@@ -110,7 +114,10 @@ class SettingsWindow(Gtk.Window):
             scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             container.set_border_width(12)
-            container.pack_start(page, False, False, 0)
+            # Expanding: the profiles page splits into two columns that have to
+            # fill the tab. The other pages stack fixed-height rows, so for
+            # them this only leaves empty space at the bottom.
+            container.pack_start(page, True, True, 0)
             scroller.add(container)
             self._notebook.append_page(scroller, Gtk.Label(label=title))
 
@@ -223,48 +230,110 @@ class SettingsWindow(Gtk.Window):
     # -------------------------------------------------------------- profiles
 
     def _build_profiles(self) -> None:
+        """The profiles, as a list on the left and one editor on the right.
+
+        One editor at a time, rather than every profile's editor stacked in a
+        column: it keeps the page short however many profiles there are, and it
+        is what leaves the graph enough room to be dragged on.
+        """
         self._clear(self._profiles_page)
-        config = self.controller.config
         self._curves = {}
+        self._point_rows = []
 
-        self._profiles_page.pack_start(_section("Saved profiles"), False, False, 0)
-        note = Gtk.Label(
-            label=(
-                "A fixed profile is one brightness. A scheduled one moves "
-                "through the day on its own, following the times you set below."
-                "\nNames and times are saved when the field loses focus."
-            ),
-            xalign=0,
-        )
-        note.set_line_wrap(True)
-        note.get_style_context().add_class("monitune-status")
-        self._profiles_page.pack_start(note, False, False, 0)
+        names = list(self.controller.config.profiles)
+        if self._selected_profile not in names:
+            self._selected_profile = names[0] if names else None
 
-        for name in list(config.profiles):
-            self._profiles_page.pack_start(
-                self._profile_row(name), False, False, 0
-            )
-            if config.profile_kind(name) == PROFILE_DYNAMIC:
-                self._profiles_page.pack_start(
-                    self._schedule_editor(name), False, False, 0
-                )
+        split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        split.pack_start(self._profile_list(names), False, False, 0)
+
+        self._detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        split.pack_start(self._detail, True, True, 0)
+
+        self._profiles_page.pack_start(split, True, True, 0)
+        self._build_detail()
+
+    def _profile_list(self, names: list[str]) -> Gtk.Widget:
+        """The column of profile names, with the current value under each."""
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        column.set_size_request(160, -1)
+
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        selected_row = None
+        for name in names:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.set_border_width(6)
+            label = Gtk.Label(label=name, xalign=0)
+            label.set_ellipsize(Pango.EllipsizeMode.END)
+            box.pack_start(label, False, False, 0)
+            detail = Gtk.Label(label=self._list_subtitle(name), xalign=0)
+            detail.get_style_context().add_class("monitune-status")
+            box.pack_start(detail, False, False, 0)
+            row.add(box)
+            listbox.add(row)
+            if name == self._selected_profile:
+                selected_row = row
+
+        # Selected before the handler is connected, so restoring the selection
+        # after a rebuild does not look like the user clicking.
+        if selected_row is not None:
+            listbox.select_row(selected_row)
+        listbox.connect("row-selected", self._on_profile_selected)
+        self._list_names = names
+
+        frame = Gtk.Frame()
+        frame.add(listbox)
+        column.pack_start(frame, True, True, 0)
 
         add = Gtk.Button(label="Add profile")
         add.connect("clicked", self._on_add_profile)
-        self._profiles_page.pack_start(add, False, False, 8)
+        column.pack_start(add, False, False, 0)
+        return column
 
-    def _profile_row(self, name: str) -> Gtk.Box:
-        """The name, the kind, the value (if fixed) and the delete button."""
+    def _list_subtitle(self, name: str) -> str:
+        config = self.controller.config
+        value = config.profile_value(name, self._now())
+        if config.profile_kind(name) == PROFILE_DYNAMIC:
+            return f"{value}% · scheduled"
+        return f"{value}%"
+
+    def _on_profile_selected(self, listbox, row) -> None:
+        if row is None:
+            return
+        index = row.get_index()
+        if not 0 <= index < len(self._list_names):
+            return
+        name = self._list_names[index]
+        if name == self._selected_profile:
+            return
+        self._selected_profile = name
+        self._build_detail_soon()
+
+    # ---------------------------------------------------------------- detail
+
+    def _build_detail(self) -> None:
+        """The editor for the selected profile."""
+        self._clear(self._detail)
+        self._curves = {}
+        self._point_rows = []
+        name = self._selected_profile
+        if name is None:
+            self._detail.pack_start(
+                Gtk.Label(label="No profiles yet."), False, False, 0
+            )
+            self._detail.show_all()
+            return
+
         config = self.controller.config
         kind = config.profile_kind(name)
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
         name_entry = Gtk.Entry()
         name_entry.set_text(name)
-        name_entry.set_hexpand(True)
         name_entry.connect("activate", self._on_rename, name)
         name_entry.connect("focus-out-event", self._on_rename_focus, name)
-        row.pack_start(name_entry, True, True, 0)
+        self._detail.pack_start(_labeled("Name", name_entry), False, False, 0)
 
         kind_combo = Gtk.ComboBoxText()
         for _, text in KIND_OPTIONS:
@@ -274,77 +343,110 @@ class SettingsWindow(Gtk.Window):
         )
         kind_combo.set_tooltip_text(KIND_HINT)
         kind_combo.connect("changed", self._on_kind_changed, name)
-        row.pack_start(kind_combo, False, False, 0)
+        self._detail.pack_start(_labeled("Kind", kind_combo), False, False, 0)
 
         if kind == PROFILE_DYNAMIC:
-            # The number is not the user's to set here: it comes from the curve.
-            now = Gtk.Label(label=f"{self.controller.profile_value(name)}% now")
-            now.get_style_context().add_class("monitune-status")
-            row.pack_start(now, False, False, 0)
+            self._detail.pack_start(self._schedule_editor(name), False, False, 0)
         else:
             spin = Gtk.SpinButton.new_with_range(0, 100, 1)
             spin.set_value(config.profile_value(name, self._now()) or 0)
             spin.connect("value-changed", self._on_profile_value, name)
-            row.pack_start(spin, False, False, 0)
+            self._detail.pack_start(_labeled("Brightness", spin), False, False, 0)
 
-        delete = Gtk.Button.new_from_icon_name(
-            "user-trash-symbolic", Gtk.IconSize.BUTTON
-        )
-        delete.set_tooltip_text(f"Delete the {name} profile")
+        delete = Gtk.Button(label=f"Delete “{name}”")
         delete.connect("clicked", self._on_delete_profile, name)
-        row.pack_start(delete, False, False, 0)
-        return row
+        self._detail.pack_end(delete, False, False, 0)
+        self._detail.show_all()
+
+    def _build_detail_soon(self) -> None:
+        """Rebuilds the editor once the signal being handled has finished.
+
+        Same hazard as `_refresh_soon`, narrower blast radius: this leaves the
+        profile list alone, so it is safe to call from a list row's own handler.
+        """
+        if self._detail_pending:
+            return
+        self._detail_pending = True
+        GLib.idle_add(self._on_detail_idle)
+
+    def _on_detail_idle(self) -> bool:
+        self._detail_pending = False
+        self._build_detail()
+        return False  # do not repeat
 
     def _schedule_editor(self, name: str) -> Gtk.Widget:
-        """The curve plus one row per point, inside an expander."""
+        """The editable graph, with one row per point underneath it."""
         points = self.controller.config.profile_points(name)
-
-        expander = Gtk.Expander(label="Schedule")
-        expander.set_expanded(name in self._expanded)
-        expander.connect("notify::expanded", self._on_expanded, name)
-
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_margin_start(12)
-        box.set_margin_bottom(8)
 
         curve = CurveView()
+        curve.set_editable(True)
         curve.set_points(points)
         curve.set_now(minute_of_day(self._now()))
+        curve.connect("points-changed", self._on_curve_changed, name)
+        curve.connect("point-preview", self._on_curve_preview)
         self._curves[name] = curve
         box.pack_start(curve, False, False, 0)
 
-        for minute, value in points:
-            box.pack_start(self._point_row(name, minute, value), False, False, 0)
+        hint = Gtk.Label(
+            label=(
+                "Drag a point to move it. Click an empty spot to add one, "
+                "right-click a point to remove it. The arrow keys nudge the "
+                "selected point."
+            ),
+            xalign=0,
+        )
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("monitune-status")
+        box.pack_start(hint, False, False, 0)
+
+        self._rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.pack_start(self._rows_box, False, False, 0)
+        self._fill_point_rows(name, points)
 
         add = Gtk.Button(label="Add point")
         add.connect("clicked", self._on_add_point, name)
         box.pack_start(add, False, False, 4)
+        return box
 
-        expander.add(box)
-        return expander
+    def _fill_point_rows(self, name: str, points) -> None:
+        self._clear(self._rows_box)
+        self._point_rows = []
+        for index in range(len(points)):
+            self._rows_box.pack_start(
+                self._point_row(name, index, points), False, False, 0
+            )
 
-    def _point_row(self, name: str, minute: int, value: int) -> Gtk.Box:
-        """One point of a schedule. Identified by its time, not its position."""
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    def _point_row(self, name: str, index: int, points) -> Gtk.Box:
+        """One point, for setting an exact time and brightness by keyboard.
 
-        time_entry = Gtk.Entry()
-        time_entry.set_text(format_time(minute))
-        time_entry.set_width_chars(6)
-        time_entry.set_max_width_chars(6)
-        time_entry.connect("activate", self._on_point_time, name, minute)
-        time_entry.connect(
-            "focus-out-event",
-            lambda entry, _event, n=name, m=minute: (
-                self._on_point_time(entry, n, m),
-                False,
-            )[1],
-        )
-        row.pack_start(time_entry, False, False, 0)
+        The hour and the minute are separate spin buttons rather than one
+        "HH:MM" field, so what gets typed is always just a number: there is no
+        format to get wrong, nothing to parse and no invalid time to reject.
+        Odd minutes are easier to reach by dragging the point anyway.
+        """
+        minute, value = points[index]
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
 
-        spin = Gtk.SpinButton.new_with_range(0, 100, 1)
-        spin.set_value(value)
-        spin.connect("value-changed", self._on_point_value, name, minute)
-        row.pack_start(spin, False, False, 0)
+        hour_spin = Gtk.SpinButton.new_with_range(0, 23, 1)
+        hour_spin.set_width_chars(2)
+        hour_spin.set_value(minute // 60)
+        hour_spin.connect("value-changed", self._on_point_changed, name, index)
+        row.pack_start(hour_spin, False, False, 0)
+
+        row.pack_start(Gtk.Label(label=":"), False, False, 0)
+
+        minute_spin = Gtk.SpinButton.new_with_range(0, 59, MINUTE_STEP)
+        minute_spin.set_width_chars(2)
+        minute_spin.set_value(minute % 60)
+        minute_spin.connect("value-changed", self._on_point_changed, name, index)
+        row.pack_start(minute_spin, False, False, 8)
+
+        value_spin = Gtk.SpinButton.new_with_range(0, 100, 1)
+        value_spin.set_width_chars(3)
+        value_spin.set_value(value)
+        value_spin.connect("value-changed", self._on_point_changed, name, index)
+        row.pack_start(value_spin, False, False, 0)
 
         percent = Gtk.Label(label="%", xalign=0)
         percent.get_style_context().add_class("monitune-status")
@@ -355,8 +457,10 @@ class SettingsWindow(Gtk.Window):
             "list-remove-symbolic", Gtk.IconSize.BUTTON
         )
         delete.set_tooltip_text("Remove this point")
-        delete.connect("clicked", self._on_delete_point, name, minute)
+        delete.connect("clicked", self._on_delete_point, name, index)
         row.pack_start(delete, False, False, 0)
+
+        self._point_rows.append((hour_spin, minute_spin, value_spin))
         return row
 
     # ------------------------------------------------------- schedule edits
@@ -364,25 +468,110 @@ class SettingsWindow(Gtk.Window):
     def _now(self):
         return self.controller.engine.now()
 
-    def _on_expanded(self, expander, _param, name: str) -> None:
-        """Remembers which schedules are open, so a rebuild does not close them."""
-        if expander.get_expanded():
-            self._expanded.add(name)
-        else:
-            self._expanded.discard(name)
+    def _commit_rows(self, name: str, index: int) -> None:
+        """The rows are the schedule: read all of them, in order, and save.
 
-    def _store_points(self, name: str, points, rebuild: bool = True) -> None:
+        Reading every row instead of patching the one that changed is what
+        makes this hard to confuse. The row that did change is then held inside
+        the gap between its neighbours, so points keep their order: a row keeps
+        its position for as long as it exists, there is no stale identity to
+        guard against, and two points can never land on the same minute.
+        """
+        points = [
+            (
+                int(hour.get_value()) * 60 + int(minute.get_value()),
+                int(value.get_value()),
+            )
+            for hour, minute, value in self._point_rows
+        ]
+        stored = self.controller.config.profile_points(name)
+        if 0 <= index < len(points) == len(stored):
+            low, high = point_window(stored, index)
+            at, value = points[index]
+            points[index] = (max(low, min(high, at)), value)
+        self._store_points(name, points)
+
+    def _store_points(self, name: str, points, rebuild: bool = False) -> None:
         """Saves a schedule and pushes it everywhere it is shown."""
         config = self.controller.config
         with config.lock:
             config.set_profile_points(name, points)
             self.controller.save_config()
         self.controller.reapply()
-        if rebuild:
-            self._refresh_soon()
-        elif name in self._curves:
-            self._curves[name].set_points(config.profile_points(name))
+
+        stored = config.profile_points(name)
+        if rebuild or len(stored) != len(self._point_rows):
+            # A point appeared or went away, so the rows have to be rebuilt —
+            # deferred, because this may be running inside the graph's own
+            # handler.
+            self._build_detail_soon()
+        else:
+            self._sync_editor(name, stored)
         self.controller.refresh_ui()
+
+    def _sync_editor(self, name: str, points) -> None:
+        """Pushes saved points back into the graph and the rows, in place.
+
+        Updating the widgets rather than rebuilding them is what lets the arrow
+        keys and a spin button's own arrows repeat: a rebuild would take the
+        focus away after the first press.
+        """
+        self._syncing = True
+        try:
+            curve = self._curves.get(name)
+            if curve is not None:
+                curve.set_points(points)
+            for index, (hour, minute, value) in enumerate(self._point_rows):
+                hour.set_value(points[index][0] // 60)
+                minute.set_value(points[index][0] % 60)
+                value.set_value(points[index][1])
+        finally:
+            self._syncing = False
+
+    def _on_point_changed(self, _spin, name: str, index: int) -> None:
+        if self._syncing:
+            return
+        self._commit_rows(name, index)
+
+    def _on_curve_changed(self, _curve, points, name: str) -> None:
+        self._store_points(name, points)
+
+    def _on_curve_preview(self, _curve, index: int, minute: int, value: int) -> None:
+        """Keeps the rows in step with a point being dragged, without saving."""
+        if not 0 <= index < len(self._point_rows):
+            return
+        self._syncing = True
+        try:
+            hour_spin, minute_spin, value_spin = self._point_rows[index]
+            hour_spin.set_value(minute // 60)
+            minute_spin.set_value(minute % 60)
+            value_spin.set_value(value)
+        finally:
+            self._syncing = False
+
+    def _on_delete_point(self, _button, name: str, index: int) -> None:
+        points = list(self.controller.config.profile_points(name))
+        if len(points) <= 1:
+            self._warn(
+                "A schedule needs at least one point. Switch the profile to "
+                "fixed instead."
+            )
+            return
+        if 0 <= index < len(points):
+            del points[index]
+            self._store_points(name, points, rebuild=True)
+
+    def _on_add_point(self, _button, name: str) -> None:
+        """Adds a point at the first free hour, keeping the current shape."""
+        config = self.controller.config
+        points = dict(config.profile_points(name))
+        for hour in range(24):
+            candidate = hour * 60
+            if candidate not in points:
+                points[candidate] = config.profile_value(name, self._now()) or 50
+                self._store_points(name, sorted(points.items()), rebuild=True)
+                return
+        self._warn("There is already a point for every hour of the day.")
 
     def _on_kind_changed(self, combo, name: str) -> None:
         """Switches a profile between fixed and scheduled, without losing it."""
@@ -394,104 +583,18 @@ class SettingsWindow(Gtk.Window):
         if wanted == config.profile_kind(name):
             return
 
-        if wanted == PROFILE_DYNAMIC:
-            # Seed a flat day at the value it had, so nothing changes until the
-            # user moves a point.
-            current = config.profile_value(name, self._now()) or 50
-            self._expanded.add(name)
-            self._store_points(name, [(0, current), (12 * 60, current)])
-        else:
-            # Keep what the schedule means right now as the fixed value.
-            current = config.profile_value(name, self._now()) or 50
-            with config.lock:
+        # Either way the brightness it means right now is carried over, so
+        # switching back and forth changes nothing on the monitor.
+        current = config.profile_value(name, self._now()) or 50
+        with config.lock:
+            if wanted == PROFILE_DYNAMIC:
+                config.set_profile_points(name, [(0, current), (12 * 60, current)])
+            else:
                 config.set_profile_static(name, current)
-                self.controller.save_config()
-            self.controller.reapply()
-            self._refresh_soon()
-            self.controller.refresh_ui()
-
-    def _reject_time(self, entry, minute: int, message: str) -> None:
-        """Explains why a time was not accepted and puts the old one back.
-
-        The dialog is modal, so GTK delivers the entry's pending focus-out
-        while it is up, which calls the handler again. Without the flag that
-        second pass raises another dialog, and so on.
-        """
-        self._editing_point = True
-        try:
-            self._warn(message)
-            entry.set_text(format_time(minute))
-        finally:
-            self._editing_point = False
-
-    def _on_point_time(self, entry, name: str, minute: int) -> None:
-        """Moves a point to another time of day.
-
-        Connected to both "activate" and "focus-out-event", so one edit runs it
-        twice: Enter, then the focus leaving. `minute` is the time this row was
-        built with, and after a successful move no point sits there any more —
-        which is how the second pass knows it has nothing left to do. Without
-        that check it re-read the new time, found it in the schedule (it had
-        just written it) and reported a collision with itself.
-        """
-        if self._editing_point:
-            return
-
-        points = dict(self.controller.config.profile_points(name))
-        if minute not in points:
-            return  # this row was already moved or removed
-
-        try:
-            wanted = parse_time(entry.get_text())
-        except ValueError:
-            self._reject_time(
-                entry, minute,
-                f"\"{entry.get_text()}\" is not a time of day (use HH:MM).",
-            )
-            return
-
-        if wanted == minute:
-            return
-        if wanted in points:
-            self._reject_time(
-                entry, minute,
-                f"There is already a point at {format_time(wanted)}.",
-            )
-            return
-
-        points[wanted] = points.pop(minute)
-        self._store_points(name, sorted(points.items()))
-
-    def _on_point_value(self, spin, name: str, minute: int) -> None:
-        points = dict(self.controller.config.profile_points(name))
-        if minute not in points:
-            return  # a stale row, from before the schedule was rebuilt
-        points[minute] = int(spin.get_value())
-        # No rebuild: that would pull focus out of the control being dragged.
-        self._store_points(name, sorted(points.items()), rebuild=False)
-
-    def _on_delete_point(self, _button, name: str, minute: int) -> None:
-        points = dict(self.controller.config.profile_points(name))
-        if len(points) <= 1:
-            self._warn(
-                "A schedule needs at least one point. Switch the profile to "
-                "fixed instead."
-            )
-            return
-        points.pop(minute, None)
-        self._store_points(name, sorted(points.items()))
-
-    def _on_add_point(self, _button, name: str) -> None:
-        """Adds a point at the first free hour, keeping the current shape."""
-        config = self.controller.config
-        points = dict(config.profile_points(name))
-        for hour in range(24):
-            candidate = hour * 60
-            if candidate not in points:
-                points[candidate] = config.profile_value(name, self._now()) or 50
-                self._store_points(name, sorted(points.items()))
-                return
-        self._warn("There is already a point for every hour of the day.")
+            self.controller.save_config()
+        self.controller.reapply()
+        self._refresh_soon()
+        self.controller.refresh_ui()
 
     def _on_rename_focus(self, entry, _event, old_name: str) -> bool:
         self._on_rename(entry, old_name)
@@ -521,10 +624,9 @@ class SettingsWindow(Gtk.Window):
                 if monitor.get("profile") == old_name:
                     monitor["profile"] = new_name
             self.controller.save_config()
-        # An open schedule editor follows the rename too.
-        if old_name in self._expanded:
-            self._expanded.discard(old_name)
-            self._expanded.add(new_name)
+        # The editor follows the profile to its new name.
+        if self._selected_profile == old_name:
+            self._selected_profile = new_name
         self._refresh_soon()
         self.controller.refresh_ui()
 
@@ -573,7 +675,8 @@ class SettingsWindow(Gtk.Window):
                     if entry.get("mode") == "profile":
                         entry["mode"] = "auto"
             self.controller.save_config()
-        self._expanded.discard(name)
+        if self._selected_profile == name:
+            self._selected_profile = None
         self._refresh_soon()
         self.controller.reapply()
         self.controller.refresh_ui()
@@ -588,6 +691,7 @@ class SettingsWindow(Gtk.Window):
         with self.controller.config.lock:
             self.controller.config.set_profile_static(name, 50)
             self.controller.save_config()
+        self._selected_profile = name
         self._refresh_soon()
         self.controller.refresh_ui()
 

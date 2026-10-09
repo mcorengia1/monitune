@@ -27,6 +27,11 @@ log = logging.getLogger(__name__)
 
 MINUTES_PER_DAY = 24 * 60
 
+# The grid the editor moves a point on: dragging and the arrow keys both
+# work in five-minute steps, fine enough to place a ramp and coarse enough
+# that a point lands where it looked like it would.
+MINUTE_STEP = 5
+
 PROFILE_STATIC = "static"
 PROFILE_DYNAMIC = "dynamic"
 
@@ -124,3 +129,36 @@ def value_at(points, minute: int) -> int | None:
         return start_value
     progress = smoothstep((position - start) / span)
     return int(round(start_value + (end_value - start_value) * progress))
+
+
+def snap_minute(minute: int, step: int = MINUTE_STEP) -> int:
+    """Rounds a minute of the day to the nearest step of the editing grid."""
+    minute = max(0, min(MINUTES_PER_DAY - 1, int(minute)))
+    snapped = int(round(minute / step)) * step
+    return max(0, min(MINUTES_PER_DAY - 1, snapped))
+
+
+def point_window(points, index: int) -> tuple[int, int]:
+    """The minutes point `index` may move to without passing its neighbours.
+
+    Keeping the points in order is what makes the editor simple: two points can
+    never land on the same minute, so there is no duplicate time to detect, no
+    collision to report and no stale identity to guard against. A point's
+    position in the list is its identity for as long as it exists.
+
+    The first and last points are free down to 00:00 and up to 23:59, which is
+    what lets a schedule cover the whole day.
+    """
+    points = list(points)
+    if not 0 <= index < len(points):
+        raise IndexError(f"no point at position {index}")
+
+    low = 0 if index == 0 else points[index - 1][0] + 1
+    high = (
+        MINUTES_PER_DAY - 1
+        if index == len(points) - 1
+        else points[index + 1][0] - 1
+    )
+    if low > high:  # wedged between two adjacent points: it cannot move
+        return points[index][0], points[index][0]
+    return low, high

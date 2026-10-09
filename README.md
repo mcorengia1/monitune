@@ -19,10 +19,10 @@ image. That means genuinely less light emitted, not just darker pixels.
   location, with a smooth transition (not a jump) around sunrise and sunset.
 - **Named profiles**, of two kinds. A **fixed** profile is one brightness
   (DayLight, Night, Movie and Full ship ready to use). A **scheduled** profile
-  is a curve you draw by hand — "07:00 at 85%, 12:00 at 100%, 23:00 at 20%" —
-  and the brightness ramps smoothly from each point to the next, on its own,
-  all day. Four points describe a usable day; add twenty-four if you want to
-  set every hour.
+  is a curve you draw by dragging points around a 24-hour graph — "07:00 at
+  85%, 12:00 at 100%, 23:00 at 20%" — and the brightness ramps smoothly from
+  each point to the next, on its own, all day. Four points describe a usable
+  day; add twenty-four if you want to set every hour.
 - **Manual brightness** with a slider, for when you want a specific value.
 - **Every monitor on its own**: one can sit in automatic while the other is
   pinned to a profile. There is an "All" tab as a shortcut, but it does not
@@ -177,10 +177,18 @@ Everything lives in `~/.config/monitune/config.json`, and is edited from
 **Preferences** (the gear in the panel):
 
 - **Monitors**: revert policy and automatic mode range, per monitor.
-- **Profiles**: create, rename, delete, and switch any of them between a fixed
-  brightness and a schedule. A scheduled profile gets an editor with the curve
-  drawn across the 24 hours, a marker on the current time, and one row per
-  point.
+- **Profiles**: the saved profiles on the left, the selected one's editor on
+  the right. Any profile switches between a fixed brightness and a schedule
+  without losing the brightness it meant at that moment.
+
+  A scheduled profile is edited on the graph itself: **drag a point** to move
+  it, **click an empty spot** to add one, **right-click a point** to remove it,
+  and the arrow keys nudge whichever point is selected. A marker shows where
+  the current time falls on the curve. Each point also gets a row underneath
+  for setting an exact hour, minute and brightness.
+
+  Points keep their order — one cannot be dragged past its neighbours — so two
+  of them can never land on the same minute.
 - **General**: default behaviour, transition length, location and tray icon
   options.
 
@@ -251,7 +259,7 @@ They need no monitors attached.
 | `schedule.py` | Hour-by-hour curves for scheduled profiles |
 | `engine.py` | Per-monitor state, modes and revert policy |
 | `daemon.py` | Scheduler, control socket and interface |
-| `ui/` | Popup panel, tray icon, preferences and the schedule graph |
+| `ui/` | Popup panel, tray icon, preferences and the schedule editor |
 
 ## Uninstalling
 
