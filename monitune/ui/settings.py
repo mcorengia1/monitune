@@ -9,7 +9,7 @@ from __future__ import annotations
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
 
 from ..config import (  # noqa: E402
     PROFILE_DYNAMIC,
@@ -87,6 +87,7 @@ class SettingsWindow(Gtk.Window):
         # Which schedules the user has open, and the graph of each one. Kept
         # across rebuilds so editing a point does not collapse the editor.
         self._expanded: set[str] = set()
+        self._refresh_pending = False
         self._curves: dict[str, CurveView] = {}
 
         self._notebook = Gtk.Notebook()
@@ -118,6 +119,26 @@ class SettingsWindow(Gtk.Window):
         self._build_profiles()
         self._build_general()
         self.show_all()
+
+    def _refresh_soon(self) -> None:
+        """Rebuilds once the signal being handled has finished emitting.
+
+        Rebuilding inline destroys the very widget whose handler is running:
+        the combo still unwinding its popup, the button still inside its own
+        click. GTK then goes on to touch an object that no longer exists, which
+        at best logs "assertion 'G_IS_OBJECT (object)' failed" and at worst
+        takes the whole process down — which is exactly what happened when
+        switching a profile to Scheduled.
+        """
+        if self._refresh_pending:
+            return
+        self._refresh_pending = True
+        GLib.idle_add(self._on_refresh_idle)
+
+    def _on_refresh_idle(self) -> bool:
+        self._refresh_pending = False
+        self.refresh()
+        return False  # do not repeat
 
     @staticmethod
     def _clear(box: Gtk.Box) -> None:
@@ -355,7 +376,7 @@ class SettingsWindow(Gtk.Window):
             self.controller.save_config()
         self.controller.reapply()
         if rebuild:
-            self.refresh()
+            self._refresh_soon()
         elif name in self._curves:
             self._curves[name].set_points(config.profile_points(name))
         self.controller.refresh_ui()
@@ -383,7 +404,7 @@ class SettingsWindow(Gtk.Window):
                 config.set_profile_static(name, current)
                 self.controller.save_config()
             self.controller.reapply()
-            self.refresh()
+            self._refresh_soon()
             self.controller.refresh_ui()
 
     def _on_point_time(self, entry, name: str, minute: int) -> None:
@@ -467,7 +488,7 @@ class SettingsWindow(Gtk.Window):
         if old_name in self._expanded:
             self._expanded.discard(old_name)
             self._expanded.add(new_name)
-        self.refresh()
+        self._refresh_soon()
         self.controller.refresh_ui()
 
     def _on_profile_value(self, spin, name: str) -> None:
@@ -516,7 +537,7 @@ class SettingsWindow(Gtk.Window):
                         entry["mode"] = "auto"
             self.controller.save_config()
         self._expanded.discard(name)
-        self.refresh()
+        self._refresh_soon()
         self.controller.reapply()
         self.controller.refresh_ui()
 
@@ -530,7 +551,7 @@ class SettingsWindow(Gtk.Window):
         with self.controller.config.lock:
             self.controller.config.set_profile_static(name, 50)
             self.controller.save_config()
-        self.refresh()
+        self._refresh_soon()
         self.controller.refresh_ui()
 
     def _warn(self, message: str) -> None:
