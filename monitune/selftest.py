@@ -297,6 +297,58 @@ def test_schedule() -> None:
           "a point with no room either side stays where it is")
 
 
+def test_apply_releases_the_lock() -> None:
+    """A DDC write must not block whoever else wants the configuration.
+
+    Every DDC operation takes about 0.4 seconds. apply_all used to hold
+    config.lock across the whole round of them, so a click in Preferences —
+    which takes the same lock to save — sat there waiting, and a few quick
+    clicks added up to the window not responding at all.
+    """
+    from . import ddc as ddc_module
+
+    config = Config.load(Path(tempfile.mkdtemp()) / "c.json")
+    config["monitors"] = {
+        "MON6": {"bus": 6, "label": "Monitor", "mode": "manual",
+                 "value": 50, "last_applied": None},
+    }
+    engine = Engine(config)
+    engine.ensure_detected = lambda *a, **k: None
+    engine._monitors = [
+        ddc_module.Monitor(key="MON6", mfg="X", model="Y", serial="6", bus=6)
+    ]
+    engine._bus_for = lambda key: 6
+
+    inside = threading.Event()
+    finish = threading.Event()
+    original = ddc_module.set_brightness
+
+    def slow_write(bus, value):
+        inside.set()
+        finish.wait(2.0)  # stand in for the 0.4s the real write takes
+
+    ddc_module.set_brightness = slow_write
+    try:
+        worker = threading.Thread(target=lambda: engine.apply_all(force=True))
+        worker.start()
+        check(inside.wait(2.0), "the write started")
+
+        # What the Preferences window does on every edit.
+        acquired = config.lock.acquire(timeout=1.0)
+        if acquired:
+            config.lock.release()
+        check(acquired, "the config lock is free while a DDC write is in flight")
+
+        finish.set()
+        worker.join(2.0)
+        check(not worker.is_alive(), "the write finished")
+        check(config.monitor("MON6")["last_applied"] == 50,
+              "and the applied value was still recorded")
+    finally:
+        ddc_module.set_brightness = original
+        finish.set()
+
+
 # ------------------------------------------------------------------- config
 
 
@@ -699,11 +751,11 @@ def test_schedule_editor() -> None:
     class _Controller:
         def __init__(self):
             self.config, self.engine = config, _Engine()
-            self.saves = 0
+            self.saves = self.reapplies = 0
         def status_snapshot(self):
             return {"monitors": [], "profiles": {}, "next_event": None}
         def save_config(self): self.saves += 1
-        def reapply(self): pass
+        def reapply(self): self.reapplies += 1
         def refresh_ui(self): pass
         def profile_value(self, name): return 50
 
@@ -740,6 +792,16 @@ def test_schedule_editor() -> None:
     check(config.profile_points("Desk") == [(0, 50), (20 * 60 + 30, 30)],
           "changing a brightness saves it")
     check(not warnings, f"ordinary edits warn about nothing ({warnings})")
+
+    # Those four edits saved four times but have not touched the monitors yet:
+    # a DDC write per click is what made holding a spin button lock the window
+    # up. They settle into a single trip once the clicking stops.
+    check(controller.saves >= 4, "every edit is saved as it happens")
+    check(controller.reapplies == 0,
+          f"no edit goes to the monitors on its own ({controller.reapplies})")
+    window._flush_reapply()
+    check(controller.reapplies == 1,
+          f"a burst of edits reaches the monitors once ({controller.reapplies})")
 
     # A collision cannot be expressed: a point is held short of its neighbour.
     first_hour = window._point_rows[0][0]
@@ -830,6 +892,7 @@ def main() -> int:
         ("ddcutil", test_ddc_parsing),
         ("config", test_config),
         ("engine", test_engine),
+        ("locking", test_apply_releases_the_lock),
         ("ipc", test_ipc_framing),
         ("ui", test_panel_focus_guard),
         ("geometry", test_curve_geometry),

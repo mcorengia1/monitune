@@ -44,6 +44,12 @@ KIND_HINT = (
     "sunrise."
 )
 
+# A burst of clicks on a spin button should reach the monitors once, when it
+# stops. Every DDC write costs about 0.4 seconds per monitor, so applying each
+# value on the way would leave the brightness stepping through them for
+# seconds after the user let go.
+REAPPLY_DELAY_MS = 400
+
 REVERT_HINT = (
     "What happens by default when you pin a profile or a manual brightness on "
     "this monitor. It can be overridden per adjustment from the panel."
@@ -96,6 +102,8 @@ class SettingsWindow(Gtk.Window):
         # Set while the editor is being filled from saved data, so writing a
         # value into a spin button does not read as the user changing it.
         self._syncing = False
+        # The pending trip to the monitors, if a change is waiting to settle.
+        self._reapply_timer = 0
 
         self._notebook = Gtk.Notebook()
         self._notebook.set_border_width(10)
@@ -149,6 +157,30 @@ class SettingsWindow(Gtk.Window):
         self._refresh_pending = False
         self.refresh()
         return False  # do not repeat
+
+    def _reapply_soon(self) -> None:
+        """Puts off the trip to the monitors until the changes stop coming.
+
+        The configuration is already saved by the time this is called, so
+        nothing is lost if the window closes first — only the hardware write
+        waits. Without it, holding down a spin button queued one round of DDC
+        writes per step, and the window had to sit through every one.
+        """
+        if self._reapply_timer:
+            GLib.source_remove(self._reapply_timer)
+        self._reapply_timer = GLib.timeout_add(REAPPLY_DELAY_MS, self._on_reapply_due)
+
+    def _on_reapply_due(self) -> bool:
+        self._reapply_timer = 0
+        self.controller.reapply()
+        return False  # do not repeat
+
+    def _flush_reapply(self) -> None:
+        """Applies what is waiting now, rather than after the delay."""
+        if self._reapply_timer:
+            GLib.source_remove(self._reapply_timer)
+            self._reapply_timer = 0
+            self.controller.reapply()
 
     @staticmethod
     def _clear(box: Gtk.Box) -> None:
@@ -225,7 +257,7 @@ class SettingsWindow(Gtk.Window):
         auto[field] = int(spin.get_value())
         entry["auto"] = auto
         self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
 
     # -------------------------------------------------------------- profiles
 
@@ -498,7 +530,7 @@ class SettingsWindow(Gtk.Window):
         with config.lock:
             config.set_profile_points(name, points)
             self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
 
         stored = config.profile_points(name)
         if rebuild or len(stored) != len(self._point_rows):
@@ -593,7 +625,7 @@ class SettingsWindow(Gtk.Window):
             else:
                 config.set_profile_static(name, current)
             self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
         self._refresh_soon()
         self.controller.refresh_ui()
 
@@ -636,7 +668,7 @@ class SettingsWindow(Gtk.Window):
         with config.lock:
             config.set_profile_static(name, int(spin.get_value()))
             self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
         self.controller.refresh_ui()
 
     def _on_delete_profile(self, _button, name: str) -> None:
@@ -679,7 +711,7 @@ class SettingsWindow(Gtk.Window):
         if self._selected_profile == name:
             self._selected_profile = None
         self._refresh_soon()
-        self.controller.reapply()
+        self._reapply_soon()
         self.controller.refresh_ui()
 
     def _on_add_profile(self, _button) -> None:
@@ -803,12 +835,12 @@ class SettingsWindow(Gtk.Window):
     def _on_transition(self, spin) -> None:
         self.controller.config["transition_minutes"] = int(spin.get_value())
         self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
 
     def _on_location(self, spin, field: str) -> None:
         self.controller.config["location"][field] = round(spin.get_value(), 4)
         self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
 
     def _on_tz(self, entry) -> None:
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -822,7 +854,7 @@ class SettingsWindow(Gtk.Window):
             return
         self.controller.config["location"]["tz"] = name
         self.controller.save_config()
-        self.controller.reapply()
+        self._reapply_soon()
 
     def _on_scroll_step(self, spin) -> None:
         self.controller.config["tray"]["scroll_step"] = int(spin.get_value())
@@ -835,5 +867,6 @@ class SettingsWindow(Gtk.Window):
             self.controller.save_config()
 
     def _on_close(self, *_args) -> bool:
+        self._flush_reapply()  # do not make the last edit wait for the window
         self.hide()
         return True  # hide instead of destroying: the window is reused

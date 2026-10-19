@@ -164,17 +164,23 @@ class Engine:
         is slow, and rewriting the same value only wears out the monitor's
         EEPROM with no visible effect.
         """
-        entry = self.config.monitor(key)
-        target = self.target_for(key)
-        if target is None:
-            return None
-        if not force and entry.get("last_applied") == target:
-            return target
+        # The lock is taken around the bookkeeping and dropped for the write
+        # itself. A DDC operation takes about 0.4 seconds, and whoever holds
+        # this lock blocks everyone waiting on it: holding it across the write
+        # froze the Preferences window for as long as the write ran.
+        with self.config.lock:
+            entry = self.config.monitor(key)
+            target = self.target_for(key)
+            if target is None:
+                return None
+            if not force and entry.get("last_applied") == target:
+                return target
+            bus = self._bus_for(key)
 
-        bus = self._bus_for(key)
         if bus is None:
             self.sync()
-            bus = self._bus_for(key)
+            with self.config.lock:
+                bus = self._bus_for(key)
             if bus is None:
                 log.warning("Monitor %s was not found", key)
                 return None
@@ -187,25 +193,33 @@ class Engine:
             log.info("Writing to bus %s failed (%s); re-detecting", bus, exc)
             try:
                 self.sync()
-                bus = self._bus_for(key)
+                with self.config.lock:
+                    bus = self._bus_for(key)
                 if bus is None:
                     raise ddc.DDCError(f"{key} is no longer connected")
                 ddc.set_brightness(bus, target)
             except ddc.DDCError as retry_exc:
                 self.last_error = str(retry_exc)
                 log.error("Could not set the brightness of %s: %s", key, retry_exc)
-                entry["last_applied"] = None
+                with self.config.lock:
+                    entry["last_applied"] = None
                 return None
 
         self.last_error = None
-        entry["last_applied"] = target
+        with self.config.lock:
+            entry["last_applied"] = target
         return target
 
     def apply_all(self, force: bool = False) -> dict[str, int | None]:
-        """Applies the brightness to every known monitor."""
+        """Applies the brightness to every known monitor.
+
+        Each monitor takes the lock for its own bookkeeping, so this does not
+        hold it across the whole round of writes: with two monitors that was
+        close to a second of everyone else being blocked.
+        """
         self.ensure_detected()
+        result = {m.key: self.apply(m.key, force) for m in self.monitors}
         with self.config.lock:
-            result = {m.key: self.apply(m.key, force) for m in self.monitors}
             self._save_if_dirty()
         return result
 
