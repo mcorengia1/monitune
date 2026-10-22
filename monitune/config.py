@@ -57,6 +57,9 @@ DEFAULTS: dict[str, Any] = {
     "defaults": {
         "revert": REVERT_NEXT_TRANSITION,
         "auto": {"min": 20, "max": 85},
+        # Off unless asked for: warming the screen takes over the monitor's
+        # "User" colour preset, which someone may have tuned by hand.
+        "temperature": {"enabled": False, "day": 6500, "night": 3400},
     },
     "monitors": {},
 }
@@ -77,6 +80,17 @@ MONITOR_DEFAULTS: dict[str, Any] = {
     "auto": None,  # None = inherit from defaults.auto
     "last_bus": None,
     "last_applied": None,
+    # Colour temperature, which moves on its own track: a monitor can follow
+    # daylight in brightness while its warmth is pinned, or the other way round.
+    "temperature": None,  # None = inherit from defaults.temperature
+    "temp_mode": MODE_AUTO,
+    "temp_manual": 6500,
+    "temp_revert_at": None,
+    "color_supported": None,  # None = not probed yet
+    # The monitor's own neutral, captured before we first change its colour:
+    # {"preset": raw 0x14 byte, "r": gain, "g": gain, "b": gain}.
+    "color_baseline": None,
+    "last_temp": None,
 }
 
 # ISO 6709 as it appears in zone.tab: +-DDMM+-DDDMM or +-DDMMSS+-DDDMMSS
@@ -411,6 +425,7 @@ class Config:
             entry = copy.deepcopy(MONITOR_DEFAULTS)
             entry["label"] = label
             entry["auto"] = copy.deepcopy(self.data["defaults"]["auto"])
+            entry["temperature"] = copy.deepcopy(self.data["defaults"]["temperature"])
             self.monitors[key] = entry
         elif label and not entry.get("label"):
             entry["label"] = label
@@ -421,6 +436,16 @@ class Config:
         entry = self.monitor(key)
         auto = entry.get("auto") or self.data["defaults"]["auto"]
         return int(auto["min"]), int(auto["max"])
+
+    def temperature_settings(self, key: str) -> tuple[bool, int, int]:
+        """(enabled, day kelvin, night kelvin) for a monitor."""
+        defaults = self.data["defaults"]["temperature"]
+        own = self.monitor(key).get("temperature") or {}
+        return (
+            bool(own.get("enabled", defaults["enabled"])),
+            int(own.get("day", defaults["day"])),
+            int(own.get("night", defaults["night"])),
+        )
 
     def revert_policy(self, key: str) -> str:
         """Effective revert policy, resolving inheritance from the default."""

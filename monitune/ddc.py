@@ -1,4 +1,4 @@
-"""DDC/CI layer: wraps `ddcutil` to read and write brightness.
+"""DDC/CI layer: wraps `ddcutil` to read and write brightness and colour.
 
 Two ideas hold this module together:
 
@@ -22,6 +22,14 @@ log = logging.getLogger(__name__)
 
 DDCUTIL = "ddcutil"
 VCP_BRIGHTNESS = "10"
+VCP_COLOR_PRESET = "14"
+VCP_GAIN_RED = "16"
+VCP_GAIN_GREEN = "18"
+VCP_GAIN_BLUE = "1A"
+
+# The colour preset whose gains the user (and we) may change. On the factory
+# presets (6500 K, sRGB...) the gains are locked or ignored.
+PRESET_USER1 = 0x0B
 
 # A sleeping or half-connected monitor may never answer; without this ceiling a
 # single call would stall the whole queue.
@@ -37,6 +45,7 @@ _RE_BUS = re.compile(r"/dev/i2c-(\d+)")
 _RE_MONITOR = re.compile(r"^\s*Monitor:\s*(.*?)\s*$")
 _RE_CONNECTOR = re.compile(r"^\s*DRM connector:\s*(\S+)")
 _RE_VCP = re.compile(r"^VCP\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)")
+_RE_VCP_NC = re.compile(r"^VCP\s+\S+\s+\S*NC((?:\s+x[0-9a-fA-F]{2})+)\s*$")
 
 
 class DDCError(Exception):
@@ -177,11 +186,41 @@ def parse_vcp(output: str) -> tuple[int, int]:
     raise DDCError(f"Could not interpret ddcutil's answer: {output!r}")
 
 
+def parse_vcp_nc(output: str) -> int:
+    """Extracts the value of a non-continuous feature from `getvcp --brief`.
+
+    Monitors answer in one of two shapes, `VCP 14 SNC x05` or
+    `VCP 14 CNC x00 x0b x00 x05`; either way the value is the last byte (sl).
+    """
+    for line in output.splitlines():
+        match = _RE_VCP_NC.match(line.strip())
+        if match:
+            return int(match.group(1).split()[-1][1:], 16)
+    raise DDCError(f"Could not interpret ddcutil's answer: {output!r}")
+
+
+def get_vcp(bus: int, code: str) -> tuple[int, int]:
+    """(current, maximum) of a continuous feature on the monitor on `bus`."""
+    return parse_vcp(_run(["--bus", str(bus), "getvcp", code, "--brief"]))
+
+
+def set_vcp(bus: int, *pairs: tuple[str, int], verify: bool = False) -> None:
+    """Writes one or more features in a single ddcutil call.
+
+    One call for several features opens the bus once: setting the three gains
+    takes about 0.7s this way instead of over a second. Without `verify` the
+    read-back is skipped, for the same reason as with the brightness; with it,
+    ddcutil fails if the monitor did not take a value.
+    """
+    args = ["--bus", str(bus)] + ([] if verify else ["--noverify"]) + ["setvcp"]
+    for code, value in pairs:
+        args += [code, str(int(value))]
+    _run(args)
+
+
 def get_brightness(bus: int) -> int:
     """Current brightness of the monitor on `bus`, normalized to 0-100."""
-    current, maximum = parse_vcp(
-        _run(["--bus", str(bus), "getvcp", VCP_BRIGHTNESS, "--brief"])
-    )
+    current, maximum = get_vcp(bus, VCP_BRIGHTNESS)
     if maximum <= 0:
         raise DDCError(f"The monitor on bus {bus} reported an invalid maximum")
     return round(current * 100 / maximum)
@@ -194,4 +233,57 @@ def set_brightness(bus: int, value: int) -> None:
     of the time, and the caller verifies for real when it matters.
     """
     value = max(0, min(100, int(value)))
-    _run(["--bus", str(bus), "--noverify", "setvcp", VCP_BRIGHTNESS, str(value)])
+    set_vcp(bus, (VCP_BRIGHTNESS, value))
+
+
+# ----------------------------------------------------------------- colour
+
+
+def supports_color(bus: int) -> bool:
+    """True if the monitor on `bus` exposes a colour preset and RGB gains.
+
+    Probed directly rather than read off the capabilities string, for the same
+    reason `detect` probes the brightness: it is faster and it does not lie.
+    """
+    try:
+        get_color_preset(bus)
+        get_gains(bus)
+        return True
+    except DDCError as exc:
+        log.info("The monitor on bus %s has no colour control over DDC/CI: %s", bus, exc)
+        return False
+
+
+def get_color_preset(bus: int) -> int:
+    """The selected colour preset (VCP 0x14), as its raw byte."""
+    return parse_vcp_nc(_run(["--bus", str(bus), "getvcp", VCP_COLOR_PRESET, "--brief"]))
+
+
+def set_color_preset(bus: int, preset: int) -> None:
+    """Selects a colour preset.
+
+    Always a call of its own: a monitor switching presets ignores whatever
+    arrives in the same breath, so gains sent along with it are lost.
+    """
+    set_vcp(bus, (VCP_COLOR_PRESET, preset), verify=True)
+
+
+def get_gains(bus: int) -> tuple[int, int, int]:
+    """The (red, green, blue) gains, in the monitor's own raw units."""
+    return tuple(  # type: ignore[return-value]
+        get_vcp(bus, code)[0] for code in (VCP_GAIN_RED, VCP_GAIN_GREEN, VCP_GAIN_BLUE)
+    )
+
+
+def set_gains(bus: int, red: int, green: int, blue: int) -> None:
+    """Writes the three gains of the selected (User) preset.
+
+    Verified: some monitors (a BenQ GW2283, for one) silently drop the last
+    of several quick writes, which would leave the screen tinted wrong while
+    we believe it right.
+    """
+    set_vcp(
+        bus,
+        (VCP_GAIN_RED, red), (VCP_GAIN_GREEN, green), (VCP_GAIN_BLUE, blue),
+        verify=True,
+    )

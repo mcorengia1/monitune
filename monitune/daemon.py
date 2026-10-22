@@ -520,14 +520,34 @@ class Daemon:
         """Applies the brightness again after a configuration change."""
         self._submit(lambda: self.engine.apply_all(force=True))
 
-    def apply_change(self, target, mode, value=None, profile=None, revert=None) -> None:
-        """Applies what was chosen in a panel tab."""
+    def apply_change(
+        self, target, mode, value=None, profile=None, revert=None,
+        temp_mode=None, temp_value=None,
+    ) -> None:
+        """Applies what was chosen in a panel tab.
+
+        Brightness and colour temperature travel as one job, so a single "Save
+        and apply" reaches the monitors in one round and refreshes the panel
+        once.
+        """
+        steps = []
         if mode == MODE_PROFILE and profile:
-            self._submit(lambda: self.engine.set_profile(target, profile, revert))
+            steps.append(lambda: self.engine.set_profile(target, profile, revert))
         elif mode == MODE_MANUAL and value is not None:
-            self._submit(lambda: self.engine.set_manual(target, int(value), revert))
+            steps.append(lambda: self.engine.set_manual(target, int(value), revert))
         elif mode == MODE_AUTO:
-            self._submit(lambda: self.engine.set_auto(target))
+            steps.append(lambda: self.engine.set_auto(target))
+
+        if temp_mode == MODE_MANUAL and temp_value is not None:
+            steps.append(lambda: self.engine.set_temperature(target, int(temp_value), revert))
+        elif temp_mode == MODE_AUTO:
+            steps.append(lambda: self.engine.set_temperature_auto(target))
+
+        if steps:
+            self._submit(lambda: [step() for step in steps])
+
+    def reset_color_calibration(self, key: str) -> None:
+        self._submit(lambda: self.engine.reset_color_calibration(key))
 
     def set_profile(self, target: str, name: str, revert=None) -> None:
         self._submit(lambda: self.engine.set_profile(target, name, revert))

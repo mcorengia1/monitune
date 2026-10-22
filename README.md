@@ -19,6 +19,9 @@ DDC/CI, just like its physical buttons. No overlays, no darkened pixels.
   (detected from the system timezone, no network needed).
 - **Profiles** — fixed brightness levels (Day, Night, Movie…) or a 24-hour
   curve you draw by dragging points on a graph.
+- **Warmer at night** — optionally lowers the monitor's own blue and green
+  gains after sunset to cut down on blue light, from a neutral 6500 K to as
+  warm as 2700 K, or pinned by hand from the panel.
 - **Per-monitor control** — each monitor has its own mode, range and profile.
 - **Temporary overrides** — pin a brightness until you change it, or let it
   return to automatic at the next sunrise or sunset.
@@ -102,7 +105,14 @@ centered on sunrise and sunset. Brightness is written with `ddcutil`, so the
 change happens in the monitor itself.
 
 Defaults are 85 % by day, 20 % at night and a 60-minute transition, all
-configurable per monitor. Settings are stored in
+configurable per monitor.
+
+Colour temperature works the same way and is off until you turn it on for a
+monitor in Preferences. Monitune first records the monitor's colour preset and
+RGB gains as its neutral, then switches it to the "User" preset and scales the
+gains down along the same daylight curve (6500 K by day, 3400 K at night by
+default). Whenever the temperature returns to 6500 K, the original preset is
+restored. Settings are stored in
 `~/.config/monitune/config.json`.
 
 ## Troubleshooting
@@ -152,6 +162,11 @@ MONITUNE_LOG=DEBUG monitune daemon
   Wayland does not expose.
 - **External monitors only.** Laptop panels don't speak DDC/CI; use your
   desktop's brightness control for those.
+- **Colour temperature needs RGB gains over DDC/CI** (VCP 0x14 and
+  0x16/0x18/0x1A). While the screen is warm, the monitor's "User" colour
+  preset is in use, and anything set there by hand is replaced. If you change
+  colours from the monitor's menu, use *Reset color calibration* in
+  Preferences.
 
 ## Contributing
 
@@ -168,6 +183,7 @@ python3 -m monitune.selftest    # run the tests (no monitor required)
 | `ddc.py`      | `ddcutil` wrapper, EDID identity and bus cache  |
 | `solar.py`    | Sunrise and sunset (NOAA, no dependencies)      |
 | `curve.py`    | Target brightness for the time of day           |
+| `color.py`    | Kelvin to RGB gains, colour temperature curve   |
 | `schedule.py` | Curves for scheduled profiles                   |
 | `engine.py`   | Per-monitor state, modes and revert policy      |
 | `daemon.py`   | Scheduler and control socket                    |

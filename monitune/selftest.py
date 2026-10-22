@@ -17,9 +17,17 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .color import (
+    NEUTRAL_K,
+    WARMEST_K,
+    gains_for,
+    kelvin_to_multipliers,
+    quantize,
+    target_kelvin,
+)
 from .config import SCHEMA_VERSION, Config, _parse_iso6709, location_for_timezone
 from .curve import smoothstep, target_brightness
-from .ddc import parse_detect, parse_vcp, _clean_stderr
+from .ddc import PRESET_USER1, parse_detect, parse_vcp, parse_vcp_nc, _clean_stderr
 from .engine import Engine
 from .ipc import take_request
 from .schedule import (
@@ -202,6 +210,16 @@ def test_ddc_parsing() -> None:
     check(parse_vcp("VCP 10 C 45 100") == (45, 100), "getvcp --brief is parsed")
     check(parse_vcp("VCP 10 C 0 100") == (0, 100), "a zero value is parsed")
 
+    # Both shapes real monitors answer the colour preset in.
+    check(parse_vcp_nc("VCP 14 SNC x0b") == 0x0B, "a short colour preset answer is parsed")
+    check(parse_vcp_nc("VCP 14 CNC x00 x0b x00 x05") == 0x05,
+          "a long colour preset answer is read from its last byte")
+    try:
+        parse_vcp_nc("VCP 16 C 50 100")
+        check(False, "a continuous answer is not mistaken for a preset")
+    except Exception:
+        check(True, "a continuous answer is not mistaken for a preset")
+
     # The permission noise ddcutil always prints is not an error.
     noisy = (
         "Device /dev/i2c-6 is not readable and writable.  Error = EACCES(13)\n"
@@ -211,6 +229,50 @@ def test_ddc_parsing() -> None:
     check(_clean_stderr(noisy) == "", "the permission noise is discarded")
     check(_clean_stderr(noisy + "Bus /dev/i2c-99 not found") == "Bus /dev/i2c-99 not found",
           "a real error survives the filter")
+
+
+# -------------------------------------------------------------------- colour
+
+
+def test_color() -> None:
+    check(kelvin_to_multipliers(NEUTRAL_K) == (1.0, 1.0, 1.0), "6500 K is exactly neutral")
+    check(kelvin_to_multipliers(9000) == (1.0, 1.0, 1.0), "nothing goes cooler than neutral")
+
+    previous = (1.0, 1.0, 1.0)
+    monotonic = True
+    for kelvin in range(NEUTRAL_K - 100, WARMEST_K - 1, -100):
+        rgb = kelvin_to_multipliers(kelvin)
+        if not (rgb[0] == 1.0 and rgb[1] <= previous[1] and rgb[2] < previous[2]):
+            monotonic = False
+        if any(not 0.0 <= channel <= 1.0 for channel in rgb):
+            monotonic = False
+        previous = rgb
+    check(monotonic, "warmer keeps red and lowers green and blue, never past 0-1")
+    check(previous[2] < previous[1] < 1.0, "blue drops faster than green")
+
+    check(gains_for(NEUTRAL_K, {"r": 50, "g": 50, "b": 50}) == (50, 50, 50),
+          "neutral writes the baseline back untouched")
+    warm_100 = gains_for(3400, {"r": 100, "g": 100, "b": 100})
+    warm_50 = gains_for(3400, {"r": 50, "g": 50, "b": 50})
+    check(warm_100[0] == 100 and warm_100[2] < warm_100[1] < 100,
+          f"a warm temperature lowers blue most ({warm_100})")
+    check(all(abs(a / 2 - b) <= 1 for a, b in zip(warm_100, warm_50)),
+          f"the gains scale with each monitor's own baseline ({warm_50})")
+
+    check(quantize(4213) == 4200, "kelvin round to the step")
+    check(quantize(1000) == WARMEST_K and quantize(9000) == NEUTRAL_K,
+          "kelvin are clamped to the supported range")
+
+    def at(hour: int, minute: int = 0) -> int:
+        moment = datetime(2026, 10, 9, hour, minute, tzinfo=BA)
+        return target_kelvin(moment, BA_LAT, BA_LON, BA, 3400, 6500, 60)
+
+    check(at(13) == 6500, "automatic warmth is neutral at midday")
+    check(at(1) == 3400, "and at its night temperature after midnight")
+    sunset = solar_day(date(2026, 10, 9), BA_LAT, BA_LON, BA).sunset
+    middle = at(sunset.hour, sunset.minute)
+    check(3400 < middle < 6500 and middle % 100 == 0,
+          f"and in between, in steps, around sunset ({middle})")
 
 
 # ----------------------------------------------------------------- schedule
@@ -349,6 +411,174 @@ def test_apply_releases_the_lock() -> None:
         finish.set()
 
 
+def test_temperature_engine() -> None:
+    """How the engine warms a monitor, against a fake DDC layer."""
+    from . import ddc as ddc_module
+
+    config = Config.load(Path(tempfile.mkdtemp()) / "c.json")
+    key = "ACR:KG271U N3:1"
+    entry = config.monitor(key, "KG271U")
+    engine = Engine(config)
+    engine.ensure_detected = lambda *a, **k: None
+    engine._monitors = [ddc_module.Monitor(key=key, mfg="ACR", model="KG271U", serial="1", bus=5)]
+    engine._bus_for = lambda _key: 5
+    engine.now = lambda: datetime(2026, 10, 9, 13, 0, tzinfo=BA)
+
+    calls: list[tuple] = []
+    state = {"preset": 0x05, "gains": (50, 50, 50), "fail": 0}
+    lock_free_during_write: list[bool] = []
+
+    def lock_is_free() -> bool:
+        """What the Preferences window would see if it saved right now."""
+        result: list[bool] = []
+
+        def probe() -> None:
+            acquired = config.lock.acquire(timeout=0.5)
+            if acquired:
+                config.lock.release()
+            result.append(acquired)
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return bool(result and result[0])
+
+    def get_color_preset(bus):
+        calls.append(("get_preset", bus))
+        return state["preset"]
+
+    def get_gains(bus):
+        calls.append(("get_gains", bus))
+        return state["gains"]
+
+    def set_gains(bus, r, g, b):
+        if state["fail"]:
+            state["fail"] -= 1
+            raise ddc_module.DDCError("bus went away")
+        lock_free_during_write.append(lock_is_free())
+        calls.append(("set_gains", bus, r, g, b))
+        state["preset"], state["gains"] = PRESET_USER1, (r, g, b)
+
+    def set_color_preset(bus, preset):
+        calls.append(("set_preset", bus, preset))
+        state["preset"] = preset
+
+    fakes = {
+        "get_color_preset": get_color_preset,
+        "get_gains": get_gains,
+        "set_gains": set_gains,
+        "set_color_preset": set_color_preset,
+        "set_brightness": lambda bus, value: None,
+        "detect": lambda probe=True: list(engine._monitors),
+        "supports_color": lambda bus: True,
+    }
+    originals = {name: getattr(ddc_module, name) for name in fakes}
+    for name, fake in fakes.items():
+        setattr(ddc_module, name, fake)
+    try:
+        # Off by default: the colour is never touched.
+        check(not config.temperature_settings(key)[0], "warming is off by default")
+        engine.apply(key, force=True)
+        check(calls == [], "with warming off the colour is left alone")
+        check(engine.temperature_for(key) is None, "and there is no temperature to report")
+
+        # On, but the monitor has no colour control.
+        entry["temperature"] = {"enabled": True, "day": 6500, "night": 3400}
+        entry["color_supported"] = False
+        engine.apply(key, force=True)
+        check(calls == [], "a monitor without colour control is left alone")
+
+        # On and supported, at midday: neutral, and never warmed, so no write.
+        entry["color_supported"] = True
+        engine.apply(key, force=True)
+        check(calls == [] and entry["last_temp"] == NEUTRAL_K,
+              "neutral on an untouched monitor needs no write")
+
+        # A warm temperature calibrates once, then writes the gains. Applied
+        # the way the scheduler does it, which must not hold the lock.
+        entry["temp_mode"], entry["temp_manual"] = "manual", 3400
+        engine.apply(key)
+        check(entry["color_baseline"] == {"preset": 0x05, "r": 50, "g": 50, "b": 50},
+              "the baseline is read before anything is written")
+        check([c[0] for c in calls] == ["get_preset", "get_gains", "set_preset", "set_gains"]
+              and calls[2] == ("set_preset", 5, PRESET_USER1),
+              f"the User preset is selected on its own before the gains ({calls})")
+        writes = [c for c in calls if c[0] == "set_gains"]
+        check(len(writes) == 1 and writes[0][2] == 50 and writes[0][4] < writes[0][3] < 50,
+              f"the warm gains come from the baseline ({writes})")
+        check(entry["last_temp"] == 3400, "the applied temperature is recorded")
+        check(lock_free_during_write == [True], "the config lock is free during the colour write")
+        engine._save_if_dirty()
+        check(Config.load(config.path).monitor(key)["color_baseline"] is not None,
+              "the baseline is persisted")
+
+        # Unchanged: nothing is written. A different temperature reuses the baseline.
+        calls.clear()
+        engine.apply(key)
+        check(calls == [], "an unchanged temperature is not written again")
+        engine.set_temperature(key, 4000)
+        check([c[0] for c in calls] == ["set_gains"],
+              "calibration happens once, and a warm monitor stays on the User preset")
+
+        # Neutral again: the original preset comes back.
+        calls.clear()
+        engine.set_temperature(key, NEUTRAL_K)
+        check(calls == [("set_gains", 5, 50, 50, 50), ("set_preset", 5, 0x05)],
+              "neutral puts the User gains back, then the monitor's own preset")
+
+        # A failed write re-detects and retries once.
+        calls.clear()
+        state["fail"] = 1
+        engine.set_temperature(key, 3000)
+        check(entry["last_temp"] == 3000, "a failed colour write is retried after re-detecting")
+
+        # The manual warmth honours the revert policy and returns to automatic.
+        engine.set_temperature(key, 3000, "next_transition")
+        check(entry["temp_revert_at"] is not None, "a pinned warmth schedules its revert")
+        entry["temp_revert_at"] = 1.0  # long past
+        engine.tick()
+        check(entry["temp_mode"] == "auto" and entry["temp_revert_at"] is None,
+              "the warmth returns to automatic when its revert is due")
+        check(entry["last_temp"] == NEUTRAL_K, "and follows daylight again (neutral at midday)")
+
+        # Turning warming off while warm hands the monitor back and lets go.
+        engine.set_temperature(key, 3400, "never")
+        check(engine.describe(key).endswith("3400 K"), "the description mentions the warmth")
+        calls.clear()
+        entry["temperature"]["enabled"] = False
+        engine.apply(key)
+        check(calls == [("set_gains", 5, 50, 50, 50), ("set_preset", 5, 0x05)],
+              "turning warming off restores the gains and the preset")
+        check(entry["color_baseline"] is None and entry["last_temp"] is None,
+              "and the monitor's colour is no longer ours")
+        calls.clear()
+        engine.apply(key, force=True)
+        check(calls == [], "after which the colour is left alone")
+
+        # A neutral that was already the user preset gets its gains back.
+        entry["temperature"]["enabled"] = True
+        state["preset"], state["gains"] = PRESET_USER1, (90, 80, 70)
+        engine.set_temperature(key, 3400)
+        calls.clear()
+        engine.set_temperature(key, NEUTRAL_K)
+        check(calls == [("set_gains", 5, 90, 80, 70)],
+              "a user-preset neutral is restored through its gains")
+
+        # Resetting the calibration forgets the baseline and reads it again.
+        engine.set_temperature(key, 3400)
+        engine.reset_color_calibration(key)
+        check(entry["color_baseline"] == {"preset": PRESET_USER1, "r": 90, "g": 80, "b": 70},
+              "a reset recalibrates from the restored neutral")
+
+        # status() exposes what the panel needs.
+        info = engine.status()["monitors"][0]
+        check(info["temp_enabled"] and info["temp_supported"] and info["temperature"] == 3400,
+              "the status carries the colour temperature")
+    finally:
+        for name, original in originals.items():
+            setattr(ddc_module, name, original)
+
+
 # ------------------------------------------------------------------- config
 
 
@@ -390,6 +620,10 @@ def test_config() -> None:
     check(old["manual_value"] == 42, "the stored monitor value is respected")
     check("revert_at" in old and "last_bus" in old,
           "an old monitor entry gains the new fields")
+    check(old["temp_mode"] == "auto" and old["color_baseline"] is None,
+          "an old monitor entry gains the colour temperature fields")
+    check(Config.load(tmp).temperature_settings("A:B:C") == (False, 6500, 3400),
+          "and inherits the default warmth, which is off")
 
     # A corrupt config does not stop startup and is kept as .broken.
     tmp.write_text("{ this is not json")
@@ -893,6 +1127,8 @@ def main() -> int:
         ("config", test_config),
         ("engine", test_engine),
         ("locking", test_apply_releases_the_lock),
+        ("colour", test_color),
+        ("warmth", test_temperature_engine),
         ("ipc", test_ipc_framing),
         ("ui", test_panel_focus_guard),
         ("geometry", test_curve_geometry),

@@ -11,6 +11,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
+from ..color import K_STEP, NEUTRAL_K, WARMEST_K, quantize  # noqa: E402
 from ..config import (  # noqa: E402
     PROFILE_DYNAMIC,
     PROFILE_STATIC,
@@ -53,6 +54,25 @@ REAPPLY_DELAY_MS = 400
 REVERT_HINT = (
     "What happens by default when you pin a profile or a manual brightness on "
     "this monitor. It can be overridden per adjustment from the panel."
+)
+
+
+WARMTH_HINT = (
+    "Warms the picture by lowering the monitor's own blue and green gains, "
+    "following daylight: the day temperature by day, the night one at night.\n\n"
+    "This takes over the monitor's \"User\" colour preset. Its original preset "
+    "comes back whenever the temperature returns to neutral (6500 K)."
+)
+
+UNSUPPORTED_HINT = (
+    "This monitor does not expose its colour preset and RGB gains over DDC/CI, "
+    "so its colour temperature cannot be changed."
+)
+
+RECALIBRATE_HINT = (
+    "Use this after changing colours from the monitor's own menu. Monitune puts "
+    "back the colours it found, forgets them and reads them again the next time "
+    "it warms the screen. It also checks again whether the monitor supports it."
 )
 
 
@@ -241,9 +261,59 @@ class SettingsWindow(Gtk.Window):
                 False, False, 0,
             )
 
+            self._temperature_rows(key, monitor.get("temp_supported", False))
+
             self._monitors_page.pack_start(
                 Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 6
             )
+
+    def _temperature_rows(self, key: str, supported: bool) -> None:
+        """Warming on or off, its day and night temperatures, and recalibration."""
+        enabled, day, night = self.controller.config.temperature_settings(key)
+
+        switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        switch.set_active(enabled and supported)
+        switch.set_sensitive(supported)
+        switch.set_tooltip_text(WARMTH_HINT if supported else UNSUPPORTED_HINT)
+        self._monitors_page.pack_start(
+            _labeled("Warm the screen at night", switch), False, False, 0
+        )
+
+        spins = []
+        for field, text, value in (
+            ("day", "Color temperature · day (K)", day),
+            ("night", "Color temperature · night (K)", night),
+        ):
+            spin = Gtk.SpinButton.new_with_range(WARMEST_K, NEUTRAL_K, K_STEP)
+            spin.set_value(value)
+            spin.set_sensitive(enabled and supported)
+            spin.connect("value-changed", self._on_temperature_changed, key, field)
+            self._monitors_page.pack_start(_labeled(text, spin), False, False, 0)
+            spins.append(spin)
+        switch.connect("notify::active", self._on_temperature_toggled, key, spins)
+
+        reset = Gtk.Button(label="Reset color calibration")
+        reset.set_tooltip_text(RECALIBRATE_HINT)
+        reset.connect("clicked", lambda *_: self.controller.reset_color_calibration(key))
+        self._monitors_page.pack_start(_labeled("", reset), False, False, 0)
+
+    def _set_temperature(self, key: str, field: str, value) -> None:
+        config = self.controller.config
+        entry = config.monitor(key)
+        temperature = dict(entry.get("temperature") or config["defaults"]["temperature"])
+        temperature[field] = value
+        entry["temperature"] = temperature
+        self.controller.save_config()
+        self._reapply_soon()
+
+    def _on_temperature_toggled(self, switch, _param, key: str, spins) -> None:
+        active = switch.get_active()
+        for spin in spins:
+            spin.set_sensitive(active)
+        self._set_temperature(key, "enabled", active)
+
+    def _on_temperature_changed(self, spin, key: str, field: str) -> None:
+        self._set_temperature(key, field, quantize(spin.get_value()))
 
     def _on_revert_changed(self, combo, key: str) -> None:
         index = combo.get_active()

@@ -38,6 +38,15 @@ CSS = """
     font-weight: bold;
     min-width: 46px;
 }
+/* The colour temperature slider reads as warm-to-neutral at a glance. */
+.monitune-warmth trough {
+    background-image: linear-gradient(to right, #ff9329, #ffd6aa, #fff9f2);
+    min-height: 6px;
+}
+.monitune-warmth highlight {
+    background-image: none;
+    background-color: transparent;
+}
 .monitune-section {
     font-size: 11px;
     opacity: 0.6;

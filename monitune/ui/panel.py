@@ -8,6 +8,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
+from ..color import K_STEP, NEUTRAL_K, WARMEST_K, quantize  # noqa: E402
 from ..config import (  # noqa: E402
     MODE_AUTO,
     MODE_MANUAL,
@@ -46,6 +47,13 @@ REVERT_TOOLTIP = (
     "automatic\"."
 )
 
+TEMP_TOOLTIP = (
+    "Lowers the monitor's blue and green so the screen looks warmer, which "
+    "cuts down on blue light in the evening.\n\n6500 K is the monitor's own "
+    "neutral white; lower numbers are warmer. \"Follow daylight\" keeps it "
+    "neutral by day and warm at night, with the range set in Preferences."
+)
+
 
 class MonitorTab(Gtk.Box):
     """One panel tab: a specific monitor, or 'All'.
@@ -67,6 +75,11 @@ class MonitorTab(Gtk.Box):
         self._applied_mode: str | None = None
         self._applied_profile: str | None = None
         self._applied_value: int | None = None
+        # The colour temperature is pending on its own: a tab can have a new
+        # brightness, a new warmth, or both waiting for the same Apply.
+        self._pending_temp_mode: str | None = None
+        self._pending_temp_value: int | None = None
+        self._applied_temp_mode: str | None = None
         self._updating = False
         self._profile_buttons: dict[str, Gtk.Button] = {}
         self._rendered_profiles: tuple = ()
@@ -103,6 +116,9 @@ class MonitorTab(Gtk.Box):
         slider_row.pack_start(self._value_label, False, False, 0)
         self.pack_start(slider_row, False, False, 0)
 
+        self._temp_section = self._build_temperature()
+        self.pack_start(self._temp_section, False, False, 0)
+
         self._revert_section = self._section("How long does this change last?")
         self.pack_start(self._revert_section, False, False, 0)
         self._revert_combo = Gtk.ComboBoxText()
@@ -125,6 +141,41 @@ class MonitorTab(Gtk.Box):
         self._apply_button.connect("clicked", self._on_apply_clicked)
         footer.pack_end(self._apply_button, False, False, 0)
         self.pack_end(footer, False, False, 0)
+
+    def _build_temperature(self) -> Gtk.Box:
+        """The colour temperature controls, hidden where warming is off.
+
+        `no_show_all` keeps the panel's show_all from revealing them on a
+        monitor without colour control; `refresh` decides instead.
+        """
+        section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        section.pack_start(self._section("Color temperature"), False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Warm on the left, neutral on the right: sliding left means "warmer".
+        self._temp_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, WARMEST_K, NEUTRAL_K, K_STEP
+        )
+        self._temp_scale.set_draw_value(False)
+        self._temp_scale.set_hexpand(True)
+        self._temp_scale.set_tooltip_text(TEMP_TOOLTIP)
+        self._temp_scale.get_style_context().add_class("monitune-warmth")
+        self._temp_scale.connect("value-changed", self._on_temp_scale_changed)
+        self._temp_label = Gtk.Label(label="--")
+        self._temp_label.get_style_context().add_class("monitune-value")
+        row.pack_start(self._temp_scale, True, True, 0)
+        row.pack_start(self._temp_label, False, False, 0)
+        section.pack_start(row, False, False, 0)
+
+        self._temp_auto_button = Gtk.Button(label="Follow daylight")
+        self._temp_auto_button.set_tooltip_text(TEMP_TOOLTIP)
+        self._temp_auto_button.connect("clicked", self._on_temp_auto_clicked)
+        section.pack_start(self._temp_auto_button, False, False, 0)
+
+        for child in section.get_children():
+            child.show_all()
+        section.set_no_show_all(True)
+        return section
 
     def _on_popup_shown(self, combo, _param) -> None:
         """Shields the focus-based close while the dropdown is open."""
@@ -202,6 +253,23 @@ class MonitorTab(Gtk.Box):
             self._scale.set_value(50)
             self._value_label.set_text("--")
 
+        available = info.get("temp_available")
+        if available is None:
+            available = bool(info.get("temp_enabled") and info.get("temp_supported"))
+        self._temp_section.set_visible(available)
+        self._applied_temp_mode = info.get("temp_mode") or None
+        self._pending_temp_mode = None
+        self._pending_temp_value = None
+        kelvin = info.get("temperature")
+        if kelvin is None:
+            kelvin = info.get("temp_target")
+        if kelvin is not None:
+            self._temp_scale.set_value(kelvin)
+            self._temp_label.set_text(f"{int(kelvin)} K")
+        else:
+            self._temp_scale.set_value(NEUTRAL_K)
+            self._temp_label.set_text("--")
+
         revert = info.get("revert")
         index = next(
             (i for i, (key, _) in enumerate(REVERT_CHOICES) if key == revert), 0
@@ -232,13 +300,21 @@ class MonitorTab(Gtk.Box):
         else:
             auto_context.remove_class("monitune-selected")
 
+        temp_mode = self._pending_temp_mode or self._applied_temp_mode
+        temp_context = self._temp_auto_button.get_style_context()
+        if temp_mode == MODE_AUTO:
+            temp_context.add_class("monitune-selected")
+        else:
+            temp_context.remove_class("monitune-selected")
+
         # Going back to automatic does not "last": the monitor starts following
         # daylight, so the question is meaningless and the control is disabled.
-        applies = mode != MODE_AUTO
+        # A pinned warmth does last, so it keeps the question alive.
+        applies = mode != MODE_AUTO or self._pending_temp_mode == MODE_MANUAL
         self._revert_combo.set_sensitive(applies)
         self._revert_section.set_sensitive(applies)
 
-        dirty = self._pending_mode is not None
+        dirty = self._pending_mode is not None or self._pending_temp_mode is not None
         self._pending_label.set_text("Not applied" if dirty else "")
         self._apply_button.set_sensitive(dirty)
 
@@ -267,9 +343,23 @@ class MonitorTab(Gtk.Box):
         self._pending_value = value
         self._update_indicators()
 
+    def _on_temp_scale_changed(self, scale) -> None:
+        kelvin = quantize(scale.get_value())
+        self._temp_label.set_text(f"{kelvin} K")
+        if self._updating:
+            return
+        self._pending_temp_mode = MODE_MANUAL
+        self._pending_temp_value = kelvin
+        self._update_indicators()
+
+    def _on_temp_auto_clicked(self, _button) -> None:
+        self._pending_temp_mode = MODE_AUTO
+        self._pending_temp_value = None
+        self._update_indicators()
+
     def _on_apply_clicked(self, _button) -> None:
         mode = self._pending_mode
-        if mode is None:
+        if mode is None and self._pending_temp_mode is None:
             return
         index = self._revert_combo.get_active()
         revert = REVERT_CHOICES[index][0] if 0 <= index < len(REVERT_CHOICES) else None
@@ -282,6 +372,8 @@ class MonitorTab(Gtk.Box):
             value=self._pending_value,
             profile=self._pending_profile,
             revert=revert,
+            temp_mode=self._pending_temp_mode,
+            temp_value=self._pending_temp_value,
         )
 
 
@@ -420,7 +512,7 @@ class Panel(Gtk.Window):
         """State of the 'All' tab: only defined when every monitor agrees."""
         if not monitors:
             return {"mode": MODE_AUTO, "profile": None, "brightness": None,
-                    "target": None, "revert": None}
+                    "target": None, "revert": None, "temp_available": False}
 
         def shared(field):
             values = {m.get(field) for m in monitors}
@@ -432,6 +524,13 @@ class Panel(Gtk.Window):
             "brightness": shared("brightness"),
             "target": shared("target"),
             "revert": shared("revert"),
+            "temp_mode": shared("temp_mode"),
+            "temperature": shared("temperature"),
+            "temp_target": shared("temp_target"),
+            # Shown when any monitor can warm: the engine skips the rest.
+            "temp_available": any(
+                m.get("temp_enabled") and m.get("temp_supported") for m in monitors
+            ),
         }
 
     # ------------------------------------------------------------ show/hide
