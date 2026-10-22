@@ -51,6 +51,16 @@ KIND_HINT = (
 # seconds after the user let go.
 REAPPLY_DELAY_MS = 400
 
+# How often the automatic values are recomputed, in minutes.
+POLL_CHOICES = [5, 10, 15, 30]
+
+POLL_HINT = (
+    "How often Monitune recomputes the brightness and colour temperature in "
+    "automatic mode and scheduled profiles. A new value is only written when it "
+    "changed, so outside sunrise and sunset nothing happens. Shorter intervals "
+    "make the transitions smoother; longer ones touch the monitors less."
+)
+
 REVERT_HINT = (
     "What happens by default when you pin a profile or a manual brightness on "
     "this monitor. It can be overridden per adjustment from the panel."
@@ -841,6 +851,18 @@ class SettingsWindow(Gtk.Window):
             False, False, 0,
         )
 
+        poll_minutes = max(1, int(config["poll_seconds"]) // 60)
+        choices = sorted(set(POLL_CHOICES) | {poll_minutes})
+        poll_combo = Gtk.ComboBoxText()
+        for minutes in choices:
+            poll_combo.append_text(f"Every {minutes} minutes")
+        poll_combo.set_active(choices.index(poll_minutes))
+        poll_combo.set_tooltip_text(POLL_HINT)
+        poll_combo.connect("changed", self._on_poll, choices)
+        self._general_page.pack_start(
+            _labeled("Update brightness and temperature", poll_combo), False, False, 0
+        )
+
         self._general_page.pack_start(_section("Location"), False, False, 0)
         hint = Gtk.Label(
             label="Detected automatically from the system timezone.", xalign=0
@@ -906,6 +928,12 @@ class SettingsWindow(Gtk.Window):
         self.controller.config["transition_minutes"] = int(spin.get_value())
         self.controller.save_config()
         self._reapply_soon()
+
+    def _on_poll(self, combo, choices) -> None:
+        index = combo.get_active()
+        if 0 <= index < len(choices):
+            self.controller.config["poll_seconds"] = choices[index] * 60
+            self.controller.save_config()
 
     def _on_location(self, spin, field: str) -> None:
         self.controller.config["location"][field] = round(spin.get_value(), 4)

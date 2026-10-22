@@ -311,8 +311,8 @@ class Engine:
             log.error("Could not set the colour temperature of %s: %s", key, exc)
             with self.config.lock:
                 # Unknown now, including which preset it is on: the next
-                # attempt starts over by selecting it, and the brightness is
-                # rewritten in case a preset switch did go through.
+                # attempt reads it again, and the brightness is rewritten in
+                # case a preset switch did go through.
                 entry["last_temp"] = None
                 entry["last_applied"] = None
             return True
@@ -342,31 +342,43 @@ class Engine:
         the half-warmed monitor for its neutral.
 
         `on_user` says the monitor is known to be on the User preset already,
-        which saves selecting it again on every step of the evening ramp.
+        which saves reading it on every step of the evening ramp. Otherwise
+        the preset is read, never assumed: selecting a preset the monitor is
+        already on, or passing through the User one on the way to neutral, is
+        a visible flash of a different white.
         """
+        current = ddc.PRESET_USER1 if on_user else None
         if baseline is None:
-            preset = ddc.get_color_preset(bus)
+            current = ddc.get_color_preset(bus)
             red, green, blue = ddc.get_gains(bus)
-            baseline = {"preset": preset, "r": red, "g": green, "b": blue}
+            baseline = {"preset": current, "r": red, "g": green, "b": blue}
             log.info("%s: colour baseline is preset 0x%02x, gains %s/%s/%s",
-                     key, preset, red, green, blue)
+                     key, current, red, green, blue)
             with self.config.lock:
                 self.config.monitor(key)["color_baseline"] = baseline
+        if current is None:
+            current = ddc.get_color_preset(bus)
 
         if target < color.NEUTRAL_K:
-            if not on_user:
+            switched = current != ddc.PRESET_USER1
+            if switched:
                 ddc.set_color_preset(bus, ddc.PRESET_USER1)
             ddc.set_gains(bus, *color.gains_for(target, baseline))
-            return baseline, not on_user
+            return baseline, switched
+
+        if current != ddc.PRESET_USER1:
+            # Already off the User preset: on its own neutral, or on one picked
+            # from the monitor's menu. Either way there is nothing of ours to
+            # undo.
+            return baseline, False
 
         # Back to neutral. The User preset gets its own gains back first: the
         # monitors report those gains whichever preset is selected, so leaving
         # them warm would hand the next calibration a warm "neutral".
-        if not on_user:
-            ddc.set_color_preset(bus, ddc.PRESET_USER1)
         ddc.set_gains(bus, baseline["r"], baseline["g"], baseline["b"])
-        if baseline["preset"] != ddc.PRESET_USER1:
-            ddc.set_color_preset(bus, baseline["preset"])
+        if baseline["preset"] == ddc.PRESET_USER1:
+            return baseline, False
+        ddc.set_color_preset(bus, baseline["preset"])
         return baseline, True
 
     def apply_all(self, force: bool = False) -> dict[str, int | None]:

@@ -98,11 +98,13 @@ Run `monitune --help` for the full list. If the command is not found, add
 
 ## How it works
 
-Monitune runs a small background daemon. It periodically computes the
-sun's position for your coordinates (NOAA algorithm) and sets each monitor's
-brightness along a smooth curve between its night minimum and day maximum,
-centered on sunrise and sunset. Brightness is written with `ddcutil`, so the
-change happens in the monitor itself.
+Monitune runs a small background daemon. Every 10 minutes (configurable in
+Preferences → General) it computes the sun's position for your coordinates
+(NOAA algorithm) and sets each monitor's brightness along a smooth curve
+between its night minimum and day maximum, centered on sunrise and sunset. A
+value is only written when it changed, so outside the transitions the monitors
+are left alone. Brightness is written with `ddcutil`, so the change happens in
+the monitor itself.
 
 Defaults are 85 % by day, 20 % at night and a 60-minute transition, all
 configurable per monitor.

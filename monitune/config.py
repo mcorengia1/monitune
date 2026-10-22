@@ -36,13 +36,21 @@ PROFILE_DYNAMIC = "dynamic"
 
 # Bumped when the stored shape changes; `migrate` brings older files forward.
 #   1 -> 2: profiles went from a plain int to {"kind", "value" | "points"}.
-SCHEMA_VERSION = 2
+#   2 -> 3: the update interval went from 5 to 10 minutes by default.
+SCHEMA_VERSION = 3
+
+# The old default update interval. A config still carrying it never chose it
+# (there was no setting for it), so it moves to the new default.
+_OLD_POLL_SECONDS = 300
 
 DEFAULTS: dict[str, Any] = {
     "version": SCHEMA_VERSION,
     "location": {"lat": -34.6037, "lon": -58.3816, "tz": "America/Argentina/Buenos_Aires"},
     "transition_minutes": 60,
-    "poll_seconds": 300,
+    # How often brightness and colour temperature are recomputed. Each change
+    # is a step the eye can catch, and a DDC write; ten minutes keeps the
+    # transitions smooth without touching the monitors more than needed.
+    "poll_seconds": 600,
     # How often the real brightness is read back from the monitor to catch
     # changes made behind our back (physical buttons, another tool, a panel that
     # reset itself). Reading costs a DDC round trip, so it is not done often.
@@ -248,6 +256,9 @@ def migrate(raw: dict) -> dict:
         if version < SCHEMA_VERSION:
             log.info("Migrating the configuration from version %s to %s", version, SCHEMA_VERSION)
         raw["profiles"] = migrated
+
+    if version < 3 and raw.get("poll_seconds") == _OLD_POLL_SECONDS:
+        raw["poll_seconds"] = DEFAULTS["poll_seconds"]
 
     raw["version"] = SCHEMA_VERSION
     return raw

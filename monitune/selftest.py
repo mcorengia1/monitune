@@ -551,6 +551,28 @@ def test_temperature_engine() -> None:
         check(calls == [("set_gains", 5, 50, 50, 50), ("set_preset", 5, 0x05)],
               "neutral puts the User gains back, then the monitor's own preset")
 
+        # A forced reapply (any edit in Preferences) on a monitor already at
+        # its neutral only reads the preset. Passing through the User preset
+        # to get there flashed a different white on screen.
+        calls.clear()
+        engine.apply(key, force=True)
+        check(calls == [("get_preset", 5)], f"a forced neutral reapply writes nothing ({calls})")
+
+        # The same after a resume, when what the monitor shows is unknown.
+        entry["last_temp"] = None
+        calls.clear()
+        engine.apply(key)
+        check(calls == [("get_preset", 5)], "an unknown neutral is read, not rewritten")
+
+        # A warm monitor already on the User preset is not switched to it again.
+        engine.set_temperature(key, 3400, "never")
+        entry["last_temp"] = None
+        calls.clear()
+        engine.apply(key)
+        check([c[0] for c in calls] == ["get_preset", "set_gains"],
+              f"an unknown warm monitor on the User preset only gets its gains ({calls})")
+        engine.set_temperature(key, NEUTRAL_K, "never")
+
         # Switching presets rewrites the brightness: some monitors keep one
         # brightness per preset, so it changes along with the colour.
         brightness_writes.clear()
@@ -688,6 +710,12 @@ def test_config() -> None:
     tmp.write_text(json.dumps({"version": 1, "profiles": {"Night": 20, "Movie": 8}}))
     migrated = Config.load(tmp)
     check(migrated["version"] == SCHEMA_VERSION, "the schema version is bumped")
+
+    # The old five-minute default moves to the new one; a chosen value stays.
+    tmp.write_text(json.dumps({"version": 2, "poll_seconds": 300}))
+    check(Config.load(tmp)["poll_seconds"] == 600, "the old default interval moves to 10 minutes")
+    tmp.write_text(json.dumps({"version": 3, "poll_seconds": 300}))
+    check(Config.load(tmp)["poll_seconds"] == 300, "an interval chosen since then is kept")
     check(migrated.profile_kind("Night") == "static", "an old profile becomes static")
     check(migrated.profile_value("Night", datetime.now()) == 20,
           "the old profile keeps its value")
