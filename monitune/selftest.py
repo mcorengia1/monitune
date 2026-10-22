@@ -210,6 +210,23 @@ def test_ddc_parsing() -> None:
     check(parse_vcp("VCP 10 C 45 100") == (45, 100), "getvcp --brief is parsed")
     check(parse_vcp("VCP 10 C 0 100") == (0, 100), "a zero value is parsed")
 
+    # A monitor that answered before is not dropped for failing one probe.
+    from . import ddc as ddc_module
+
+    original_run, original_get = ddc_module._run, ddc_module.get_brightness
+
+    def busy(_bus):
+        raise ddc_module.DDCError("busy")
+
+    ddc_module._run = lambda args, timeout=0: DETECT_SAMPLE
+    ddc_module.get_brightness = busy
+    try:
+        found = ddc_module.detect(known=frozenset({"BNQ:BenQ GW2283:XAL01040019"}))
+        check([m.key for m in found] == ["BNQ:BenQ GW2283:XAL01040019"],
+              "a known monitor survives a failed probe; an unknown one does not")
+    finally:
+        ddc_module._run, ddc_module.get_brightness = original_run, original_get
+
     # Both shapes real monitors answer the colour preset in.
     check(parse_vcp_nc("VCP 14 SNC x0b") == 0x0B, "a short colour preset answer is parsed")
     check(parse_vcp_nc("VCP 14 CNC x00 x0b x00 x05") == 0x05,
@@ -463,13 +480,21 @@ def test_temperature_engine() -> None:
         calls.append(("set_preset", bus, preset))
         state["preset"] = preset
 
+    brightness_writes: list[int] = []
+    detections: list[frozenset] = []
+
+    def fake_detect(probe=True, known=frozenset()):
+        detections.append(known)
+        return list(engine._monitors)
+
     fakes = {
         "get_color_preset": get_color_preset,
         "get_gains": get_gains,
         "set_gains": set_gains,
         "set_color_preset": set_color_preset,
-        "set_brightness": lambda bus, value: None,
-        "detect": lambda probe=True: list(engine._monitors),
+        "get_brightness": lambda bus: brightness_writes[-1] if brightness_writes else 50,
+        "set_brightness": lambda bus, value: brightness_writes.append(value),
+        "detect": fake_detect,
         "supports_color": lambda bus: True,
     }
     originals = {name: getattr(ddc_module, name) for name in fakes}
@@ -526,11 +551,31 @@ def test_temperature_engine() -> None:
         check(calls == [("set_gains", 5, 50, 50, 50), ("set_preset", 5, 0x05)],
               "neutral puts the User gains back, then the monitor's own preset")
 
-        # A failed write re-detects and retries once.
+        # Switching presets rewrites the brightness: some monitors keep one
+        # brightness per preset, so it changes along with the colour.
+        brightness_writes.clear()
+        engine.apply(key)
+        check(brightness_writes == [], "an unchanged monitor gets no brightness write")
+        engine.set_temperature(key, 3600)
+        check(brightness_writes == [entry["last_applied"]] and brightness_writes[0] is not None,
+              f"entering the User preset rewrites the brightness ({brightness_writes})")
+        brightness_writes.clear()
+        engine.set_temperature(key, 3300)
+        check(brightness_writes == [], "a step that stays on the User preset does not")
+        engine.set_temperature(key, NEUTRAL_K)
+        check(len(brightness_writes) == 1, "leaving it for the monitor's own preset does")
+
+        # A failed write does not re-detect: the monitor is busy, not gone, and
+        # a scan in that moment used to drop it from the list.
         calls.clear()
+        detections.clear()
         state["fail"] = 1
-        engine.set_temperature(key, 3000)
-        check(entry["last_temp"] == 3000, "a failed colour write is retried after re-detecting")
+        engine.set_temperature(key, 3000, "never")
+        check(detections == [], "a failed colour write does not trigger a scan")
+        check(entry["last_temp"] is None and engine.last_error,
+              "it is recorded as unknown, with the error shown")
+        engine.tick()
+        check(entry["last_temp"] == 3000, "and the next tick writes it")
 
         # The manual warmth honours the revert policy and returns to automatic.
         engine.set_temperature(key, 3000, "next_transition")

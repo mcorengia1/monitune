@@ -153,12 +153,17 @@ def parse_detect(output: str) -> list[Monitor]:
     return monitors
 
 
-def detect(probe: bool = True) -> list[Monitor]:
+def detect(probe: bool = True, known: frozenset[str] = frozenset()) -> list[Monitor]:
     """Scans every I2C bus and returns the controllable monitors.
 
     With `probe=True` any monitor that does not answer VCP 0x10 is dropped: not
     every monitor supports brightness over DDC/CI, and probing it directly is
     faster and more reliable than reading its capabilities string.
+
+    Monitors in `known` have answered before and are not probed again. A
+    monitor busy for a moment (switching colour presets, say) fails the probe
+    just like one with no brightness control at all, and dropping it for that
+    left it missing from the panel until the next manual sync.
     """
     monitors = parse_detect(_run(["detect", "--brief"], timeout=30))
     if not probe:
@@ -166,6 +171,9 @@ def detect(probe: bool = True) -> list[Monitor]:
 
     usable = []
     for monitor in monitors:
+        if monitor.key in known:
+            usable.append(monitor)
+            continue
         try:
             get_brightness(monitor.bus)
             usable.append(monitor)

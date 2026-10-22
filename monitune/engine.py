@@ -44,6 +44,7 @@ class Engine:
         # the user asked). Whoever finishes the operation persists it.
         self._dirty = False
         self._last_verify = 0.0
+        self._color_error: str | None = None
 
     # ------------------------------------------------------------- location
 
@@ -85,7 +86,13 @@ class Engine:
         This is the panel's "sync" action, and also the recovery plan when a
         write fails.
         """
-        detected = ddc.detect()
+        with self.config.lock:
+            # A monitor that ever answered keeps its place: see `ddc.detect`.
+            known = frozenset(
+                key for key, entry in self.config.monitors.items()
+                if entry.get("last_bus") is not None
+            )
+        detected = ddc.detect(known=known)
         with self.config.lock:
             unprobed = [
                 m for m in detected
@@ -193,12 +200,19 @@ class Engine:
     # ---------------------------------------------------------- application
 
     def apply(self, key: str, force: bool = False) -> int | None:
-        """Brings a monitor to its due brightness and colour temperature.
+        """Brings a monitor to its due colour temperature and brightness.
 
-        Returns the applied brightness.
+        Returns the applied brightness. The colour goes first because some
+        monitors (a BenQ GW2283, for one) keep a brightness per colour preset:
+        switching preset changes the brightness too, so it is written again.
         """
-        value = self._apply_brightness(key, force)
-        self._apply_temperature(key, force)
+        switched = self._apply_temperature(key, force)
+        color_error = self._color_error
+        value = self._apply_brightness(key, force or switched)
+        if color_error:
+            # A successful brightness write clears the error; the colour's
+            # failure still has to reach the panel.
+            self.last_error = color_error
         return value
 
     def _apply_brightness(self, key: str, force: bool = False) -> int | None:
@@ -254,13 +268,17 @@ class Engine:
             entry["last_applied"] = target
         return target
 
-    def _apply_temperature(self, key: str, force: bool = False) -> int | None:
-        """Writes the due colour temperature over DDC. Returns it, in kelvin.
+    def _apply_temperature(self, key: str, force: bool = False) -> bool:
+        """Writes the due colour temperature over DDC.
 
-        Same discipline as the brightness: the lock covers the bookkeeping
-        only, an unchanged value is not written again, and a failed write
-        re-detects and retries once.
+        Returns True if the colour preset was switched, which the brightness
+        has to know about. The lock covers the bookkeeping only and an
+        unchanged value is not written again. A failed write is left for the
+        next tick rather than re-detected: a monitor failing a colour write is
+        usually busy, not gone, and a scan in that moment is what used to drop
+        it from the list.
         """
+        self._color_error = None
         with self.config.lock:
             entry = self.config.monitor(key)
             target = self.temperature_for(key)
@@ -268,42 +286,36 @@ class Engine:
             releasing = target is None
             if releasing:
                 if baseline is None:
-                    return None  # we never touched this monitor's colour
+                    return False  # we never touched this monitor's colour
                 # Warming was turned off after we changed the colour: hand the
                 # monitor back the way we found it, and stop owning it.
                 target = color.NEUTRAL_K
             elif not force and entry.get("last_temp") == target:
-                return target
+                return False
             if target >= color.NEUTRAL_K and baseline is None:
                 # Never warmed, so the monitor already shows its own neutral.
                 entry["last_temp"] = target
-                return target
+                return False
             # Only a monitor we left warm is known to sit on the User preset.
             warm = entry.get("last_temp")
             on_user = warm is not None and warm < color.NEUTRAL_K
             bus = self._bus_for(key)
 
         if bus is None:
-            return None
+            return False
 
         try:
-            baseline = self._write_color(key, bus, target, baseline, on_user)
+            baseline, switched = self._write_color(key, bus, target, baseline, on_user)
         except ddc.DDCError as exc:
-            log.info("Writing the colour of bus %s failed (%s); re-detecting", bus, exc)
-            try:
-                self.sync()
-                with self.config.lock:
-                    bus = self._bus_for(key)
-                    baseline = entry.get("color_baseline") or baseline
-                if bus is None:
-                    raise ddc.DDCError(f"{key} is no longer connected")
-                baseline = self._write_color(key, bus, target, baseline, False)
-            except ddc.DDCError as retry_exc:
-                self.last_error = str(retry_exc)
-                log.error("Could not set the colour temperature of %s: %s", key, retry_exc)
-                with self.config.lock:
-                    entry["last_temp"] = None
-                return None
+            self.last_error = self._color_error = str(exc)
+            log.error("Could not set the colour temperature of %s: %s", key, exc)
+            with self.config.lock:
+                # Unknown now, including which preset it is on: the next
+                # attempt starts over by selecting it, and the brightness is
+                # rewritten in case a preset switch did go through.
+                entry["last_temp"] = None
+                entry["last_applied"] = None
+            return True
 
         with self.config.lock:
             if releasing:
@@ -315,13 +327,15 @@ class Engine:
             # The baseline is the only record of the monitor's own neutral, so
             # it has to reach disk even when nobody asked for a save.
             self._dirty = True
-        return None if releasing else target
+        return switched
 
     def _write_color(
         self, key: str, bus: int, target: int, baseline: dict | None,
         on_user: bool = False,
-    ) -> dict:
-        """Calibrates if needed, then writes `target`. Returns the baseline.
+    ) -> tuple[dict, bool]:
+        """Calibrates if needed, then writes `target`.
+
+        Returns the baseline and whether the colour preset was switched.
 
         The calibration is stored on the entry the moment it is read, before
         any write: if a write then fails halfway, the retry must not mistake
@@ -343,7 +357,7 @@ class Engine:
             if not on_user:
                 ddc.set_color_preset(bus, ddc.PRESET_USER1)
             ddc.set_gains(bus, *color.gains_for(target, baseline))
-            return baseline
+            return baseline, not on_user
 
         # Back to neutral. The User preset gets its own gains back first: the
         # monitors report those gains whichever preset is selected, so leaving
@@ -353,7 +367,7 @@ class Engine:
         ddc.set_gains(bus, baseline["r"], baseline["g"], baseline["b"])
         if baseline["preset"] != ddc.PRESET_USER1:
             ddc.set_color_preset(bus, baseline["preset"])
-        return baseline
+        return baseline, True
 
     def apply_all(self, force: bool = False) -> dict[str, int | None]:
         """Applies the brightness to every known monitor.
@@ -500,7 +514,7 @@ class Engine:
                 entry["temp_mode"] = MODE_MANUAL
                 entry["temp_manual"] = kelvin
                 self._schedule_revert(key, revert, "temp_revert_at")
-                self._apply_temperature(key)
+                self.apply(key)
             self._dirty = False
             self.config.save()
 
@@ -511,7 +525,7 @@ class Engine:
                 entry = self.config.monitor(key)
                 entry["temp_mode"] = MODE_AUTO
                 entry["temp_revert_at"] = None
-                self._apply_temperature(key)
+                self.apply(key)
             self._dirty = False
             self.config.save()
 

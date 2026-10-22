@@ -142,7 +142,18 @@ the icon.
 <summary><b>Brightness changes are slow</b></summary>
 
 Each DDC/CI operation takes around 0.4 s per monitor. This is a limit of the
-protocol.
+protocol. Changing the colour temperature takes a few writes, so the first
+warm-up of the evening can take a couple of seconds per monitor.
+
+</details>
+
+<details>
+<summary><b>The colours look wrong after using the monitor's menu</b></summary>
+
+Monitune remembers each monitor's colours from before it first warmed them.
+If you change them from the on-screen menu afterwards, open Preferences →
+Monitors and press **Reset color calibration**. It also checks again whether
+the monitor supports colour control.
 
 </details>
 
