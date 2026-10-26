@@ -641,6 +641,9 @@ def test_temperature_engine() -> None:
         info = engine.status()["monitors"][0]
         check(info["temp_enabled"] and info["temp_supported"] and info["temperature"] == 3400,
               "the status carries the colour temperature")
+        check(info["temp_target"] == 3400 and info["temp_auto"] == engine.auto_temperature(key)
+              and info["temp_auto"] != 3400,
+              "the status also says where daylight would put a pinned temperature")
     finally:
         for name, original in originals.items():
             setattr(ddc_module, name, original)

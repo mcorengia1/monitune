@@ -186,6 +186,11 @@ class Engine:
             return None
         if entry.get("temp_mode") == MODE_MANUAL:
             return color.quantize(entry.get("temp_manual", color.NEUTRAL_K))
+        return self.auto_temperature(key)
+
+    def auto_temperature(self, key: str) -> int:
+        """What following daylight would give right now, whatever the mode."""
+        _enabled, day, night = self.config.temperature_settings(key)
         location = self.config["location"]
         return color.target_kelvin(
             self.now(),
@@ -689,6 +694,7 @@ class Engine:
                     "temp_mode": entry.get("temp_mode", MODE_AUTO),
                     "temperature": entry.get("last_temp"),
                     "temp_target": self.temperature_for(monitor.key),
+                    "temp_auto": self.auto_temperature(monitor.key),
                 }
             )
 

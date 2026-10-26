@@ -51,7 +51,8 @@ TEMP_TOOLTIP = (
     "Lowers the monitor's blue and green so the screen looks warmer, which "
     "cuts down on blue light in the evening.\n\n6500 K is the monitor's own "
     "neutral white; lower numbers are warmer. \"Follow daylight\" keeps it "
-    "neutral by day and warm at night, with the range set in Preferences."
+    "neutral by day and warm at night, with the range set in Preferences. "
+    "Clicking it while it is on pins the temperature shown."
 )
 
 
@@ -80,6 +81,8 @@ class MonitorTab(Gtk.Box):
         self._pending_temp_mode: str | None = None
         self._pending_temp_value: int | None = None
         self._applied_temp_mode: str | None = None
+        self._applied_temp_value: int | None = None
+        self._auto_temp_value: int | None = None
         self._updating = False
         self._profile_buttons: dict[str, Gtk.Button] = {}
         self._rendered_profiles: tuple = ()
@@ -263,6 +266,9 @@ class MonitorTab(Gtk.Box):
         kelvin = info.get("temperature")
         if kelvin is None:
             kelvin = info.get("temp_target")
+        self._applied_temp_value = int(kelvin) if kelvin is not None else None
+        auto_kelvin = info.get("temp_auto")
+        self._auto_temp_value = int(auto_kelvin) if auto_kelvin is not None else None
         if kelvin is not None:
             self._temp_scale.set_value(kelvin)
             self._temp_label.set_text(f"{int(kelvin)} K")
@@ -353,8 +359,25 @@ class MonitorTab(Gtk.Box):
         self._update_indicators()
 
     def _on_temp_auto_clicked(self, _button) -> None:
-        self._pending_temp_mode = MODE_AUTO
-        self._pending_temp_value = None
+        # A toggle: on, it pins the temperature showing right now; off, it goes
+        # back to following daylight. Toggling back to what is applied is no
+        # change at all, so nothing is left pending.
+        if (self._pending_temp_mode or self._applied_temp_mode) == MODE_AUTO:
+            mode, kelvin = MODE_MANUAL, quantize(self._temp_scale.get_value())
+        else:
+            mode, kelvin = MODE_AUTO, None
+        unchanged = mode == self._applied_temp_mode and (
+            mode == MODE_AUTO or kelvin == self._applied_temp_value
+        )
+        self._pending_temp_mode = None if unchanged else mode
+        self._pending_temp_value = None if unchanged else kelvin
+        if mode == MODE_AUTO and self._auto_temp_value is not None:
+            # Show where daylight puts it, so the slider never lies about
+            # what Apply will do.
+            self._updating = True
+            self._temp_scale.set_value(self._auto_temp_value)
+            self._temp_label.set_text(f"{self._auto_temp_value} K")
+            self._updating = False
         self._update_indicators()
 
     def _on_apply_clicked(self, _button) -> None:
@@ -527,6 +550,7 @@ class Panel(Gtk.Window):
             "temp_mode": shared("temp_mode"),
             "temperature": shared("temperature"),
             "temp_target": shared("temp_target"),
+            "temp_auto": shared("temp_auto"),
             # Shown when any monitor can warm: the engine skips the rest.
             "temp_available": any(
                 m.get("temp_enabled") and m.get("temp_supported") for m in monitors
